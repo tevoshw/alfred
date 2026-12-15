@@ -1,10 +1,16 @@
 """Mic 32 ms -> Silero VAD -> buffer (pré-roll + fala + silêncio) -> Whisper -> fila de textos."""
 
+import json
+import os
 import queue
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from collections import deque
 from enum import Enum
+from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
@@ -27,8 +33,13 @@ text_queue: queue.Queue[str] = queue.Queue()
 prompt_queue: queue.Queue[str] = queue.Queue()
 
 SYSTEM_PROMPT = "Você é o Alfred. Responda em português, de forma curta."
+LLM_MODEL = "grok-4.3"
+GROK_URL = "https://api.x.ai/v1/chat/completions"
 
+##############################################################################################################
+# VAD E SPEECH BUFFER
 
+# Speech Buffer
 class SpeechBuffer:
     """Monta o áudio de uma frase para o Whisper.
 
@@ -97,6 +108,7 @@ class SpeechBuffer:
         self._speech_ms = 0  # zera o tempo de fala
         return audio  # áudio concatenado
 
+
 # VAD loop
 # Verifica se o bloco é fala ou não, e passa pro buffer (sendo fala ou não)
 def _vad_loop(vad, block_queue: queue.Queue, utterance_queue: queue.Queue) -> None:
@@ -111,6 +123,10 @@ def _vad_loop(vad, block_queue: queue.Queue, utterance_queue: queue.Queue) -> No
         if utterance is not None:
             utterance_queue.put(utterance)
 
+
+
+
+##############################################################################################################
 # Whisper Loop
 def _whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
     while True:
@@ -128,13 +144,64 @@ def _whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
         if text:
             text_queue.put(text)
 
-
+##############################################################################################################
+# Flow State LOGIC
 class FlowState(Enum):
     IDLE = "idle"
     ATIVO = "ativo"
     PROCESSANDO = "processando"
 
 
+IDLE_AFTER_S = 10
+_state_cv = threading.Condition()
+_flow_state = FlowState.IDLE
+_active_at: float | None = None
+
+
+# Define o novo estado do fluxo
+def _set_flow_state(state: FlowState) -> None:
+    global _flow_state, _active_at
+    with _state_cv:
+        _flow_state = state
+        _active_at = time.monotonic() if state is FlowState.ATIVO else None # Começa a contar o tempo se o state for ATIVO
+        _state_cv.notify_all() # Avisa todas as threads que o state mudou
+
+
+def _idle_watch() -> None:
+    """10 s em ATIVO sem montagem nova devolve o fluxo para IDLE."""
+    while True:
+        with _state_cv:
+            # Se o state do fluxo não for ATIVO ou o active_at for None, espera.
+            if _flow_state is not FlowState.ATIVO or _active_at is None:
+                _state_cv.wait()
+                continue
+
+            # Se for ativo, começa a contar o tempo (10s)
+            remaining = IDLE_AFTER_S - (time.monotonic() - _active_at)
+            if remaining > 0: # Se o tempo restante for maior que 0, trava denovo
+                _state_cv.wait(timeout=remaining) # thread aqui dorme por mais timeout segundos
+                continue
+
+            # Se o tempo restante for 0, define o state para IDLE e zera o active_at
+            _flow_state = FlowState.IDLE
+            _active_at = None
+            _state_cv.notify_all()
+
+
+
+##############################################################################################################
+# Monta o prompt e coloca na fila
+def montar_prompt(
+    text: str,
+    memoria_longa: str = "",
+    memoria_curta: list[str] | None = None,
+) -> str:
+    """Junta as partes do pedido. Não lê fila e não muda o estado do fluxo."""
+    curta = "\n".join(memoria_curta or [])
+    partes = [SYSTEM_PROMPT, memoria_longa, curta, text.strip()]
+    return "\n\n".join(parte for parte in partes if parte)
+
+# Decide se o texto da fila segue ou é descartado.
 def decidir_fluxo(state: FlowState, text: str) -> FlowState | None:
     """Decide se o texto da fila segue ou é descartado.
 
@@ -149,34 +216,94 @@ def decidir_fluxo(state: FlowState, text: str) -> FlowState | None:
         return None
     return FlowState.PROCESSANDO
 
+# Verifica o state atual
+def _flow_state_now() -> FlowState:
+    with _state_cv:
+        return _flow_state
 
-def montar_prompt(
-    text: str,
-    memoria_longa: str = "",
-    memoria_curta: list[str] | None = None,
-) -> str:
-    """Junta as partes do pedido. Não lê fila e não muda o estado do fluxo."""
-    curta = "\n".join(memoria_curta or [])
-    partes = [SYSTEM_PROMPT, memoria_longa, curta, text.strip()]
-    return "\n\n".join(parte for parte in partes if parte)
+# Espera até que o estado PROCESSANDO TERMINE.
+def _wait_until_listening() -> None:
+    with _state_cv:
+        while _flow_state is FlowState.PROCESSANDO:
+            _state_cv.wait() # Dorme até que o state saia de PROCESSANDO E ALGUEM AVISE
 
-
+# Flow Loop
 def _flow_loop() -> None:
-    state = FlowState.IDLE
     while True:
+
+        # Se uma query nova chega, e ja estamos processando uma, espera até acabar
+        _wait_until_listening()
+
+        # Pega o texto da fila
         text = text_queue.get()
         if text is None:
             prompt_queue.put(None)
             return
-        nxt = decidir_fluxo(state, text)
+
+        # Função para decidir o state fluxo
+        nxt = decidir_fluxo(_flow_state_now(), text)
         if nxt is None:
             continue
-        state = FlowState.PROCESSANDO
+
+        # Define o estado para PROCESSANDO
+        _set_flow_state(nxt)
+
+        # Monta o prompt e coloca na fila
         prompt_queue.put(montar_prompt(text))
+
+        # Printa o texto
         print(text, flush=True)
-        state = FlowState.ATIVO
 
 
+##############################################################################################################
+# LLM Loop
+# Carrega as variáveis de ambiente do .env
+def _load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+# Chama a LLM e pega a resposta
+def chamar_llm(prompt: str) -> str:
+    _load_env(Path(__file__).with_name(".env"))
+    api_key = os.environ.get("GROK_API_KEY", "")
+    if not api_key:
+        raise RuntimeError("GROK_API_KEY ausente no .env")
+    print(f'Chamada do modelo e etc')
+    return "Resposta do modelo"
+
+# Define o estado para ATIVO pós resposta da LLM
+def resposta_terminou() -> None:
+    """A resposta acabou: escuta ativa e o relógio de 10 s começa do zero."""
+    _set_flow_state(FlowState.ATIVO)
+
+# LLM Loop
+def _llm_loop() -> None:
+    while True:
+        prompt = prompt_queue.get()
+        if prompt is None:
+            return
+        try:
+            reply = chamar_llm(prompt) # Chama a LLM e pega a resposta
+        except (urllib.error.URLError, TimeoutError, KeyError, RuntimeError) as exc:
+            print(f"LLM: {exc}", file=sys.stderr, flush=True)
+            reply = None
+
+        # Se teve resposta, printa e define o estado para ATIVO
+        if reply:
+            print(reply, flush=True)
+            resposta_terminou() # Chama para definir o estado para ATIVO
+        else:
+            print(f'Não teve resposta', file=sys.stderr, flush=True) # Printa se não teve resposta
+
+
+##############################################################################################################
+# MAIN LOOP
 def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Carregando Whisper large-v3-turbo ({device})...", flush=True)
@@ -197,6 +324,8 @@ def main() -> None:
     threading.Thread(target=_whisper_loop, args=(model, utterance_queue), daemon=True).start()
     printer = threading.Thread(target=_flow_loop, daemon=True)
     printer.start()
+    threading.Thread(target=_llm_loop, daemon=True).start()
+    threading.Thread(target=_idle_watch, daemon=True).start()
 
     # Func para add audio aos block_queue
     def on_audio(indata, _frames, _time_info, status) -> None:
