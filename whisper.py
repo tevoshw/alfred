@@ -4,6 +4,7 @@ import queue
 import sys
 import threading
 from collections import deque
+from enum import Enum
 
 import numpy as np
 import sounddevice as sd
@@ -21,6 +22,11 @@ VAD_THRESHOLD = 0.5
 
 # Queue para armazenar os textos já transcritos (que já foram passados pelo Whisper)
 text_queue: queue.Queue[str] = queue.Queue()
+
+# Queue de prompts já montados, prontos para a LLM
+prompt_queue: queue.Queue[str] = queue.Queue()
+
+SYSTEM_PROMPT = "Você é o Alfred. Responda em português, de forma curta."
 
 
 class SpeechBuffer:
@@ -123,12 +129,52 @@ def _whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
             text_queue.put(text)
 
 
-def _print_texts() -> None:
+class FlowState(Enum):
+    IDLE = "idle"
+    ATIVO = "ativo"
+    PROCESSANDO = "processando"
+
+
+def decidir_fluxo(state: FlowState, text: str) -> FlowState | None:
+    """Decide se o texto da fila segue ou é descartado.
+
+    IDLE: segue só se 'alfred' estiver no texto. Sem a palavra, descarta.
+    ATIVO: segue direto.
+    O texto aceito muda o estado para PROCESSANDO.
+    Em PROCESSANDO a fila não deve ser lida; a função não consome o texto.
+    """
+    if state is FlowState.PROCESSANDO:
+        return state
+    if state is FlowState.IDLE and "alfred" not in text.casefold():
+        return None
+    return FlowState.PROCESSANDO
+
+
+def montar_prompt(
+    text: str,
+    memoria_longa: str = "",
+    memoria_curta: list[str] | None = None,
+) -> str:
+    """Junta as partes do pedido. Não lê fila e não muda o estado do fluxo."""
+    curta = "\n".join(memoria_curta or [])
+    partes = [SYSTEM_PROMPT, memoria_longa, curta, text.strip()]
+    return "\n\n".join(parte for parte in partes if parte)
+
+
+def _flow_loop() -> None:
+    state = FlowState.IDLE
     while True:
         text = text_queue.get()
         if text is None:
+            prompt_queue.put(None)
             return
+        nxt = decidir_fluxo(state, text)
+        if nxt is None:
+            continue
+        state = FlowState.PROCESSANDO
+        prompt_queue.put(montar_prompt(text))
         print(text, flush=True)
+        state = FlowState.ATIVO
 
 
 def main() -> None:
@@ -149,7 +195,7 @@ def main() -> None:
     print(f'Iniciando threads de VAD e Whisper...')
     threading.Thread(target=_vad_loop, args=(vad, block_queue, utterance_queue), daemon=True).start()
     threading.Thread(target=_whisper_loop, args=(model, utterance_queue), daemon=True).start()
-    printer = threading.Thread(target=_print_texts, daemon=True)
+    printer = threading.Thread(target=_flow_loop, daemon=True)
     printer.start()
 
     # Func para add audio aos block_queue
