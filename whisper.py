@@ -12,6 +12,22 @@ from collections import deque
 from enum import Enum
 from pathlib import Path
 
+def _register_cuda_dlls() -> None:
+    """Coloca a cuBLAS 12 no caminho antes de o CTranslate2 carregar."""
+    nvidia_root = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+    bins: list[str] = []
+    for name in ("cublas", "cudnn", "cuda_nvrtc"):
+        bin_dir = nvidia_root / name / "bin"
+        if not bin_dir.is_dir():
+            continue
+        os.add_dll_directory(str(bin_dir))
+        bins.append(str(bin_dir))
+    if bins:
+        os.environ["PATH"] = os.pathsep.join(bins) + os.pathsep + os.environ.get("PATH", "")
+
+
+_register_cuda_dlls()
+
 import numpy as np
 import sounddevice as sd
 import torch
@@ -32,13 +48,12 @@ text_queue: queue.Queue[str] = queue.Queue()
 # Queue de prompts já montados, prontos para a LLM
 prompt_queue: queue.Queue[str] = queue.Queue()
 
-SYSTEM_PROMPT = "Você é o Alfred. Responda em português, de forma curta."
-LLM_MODEL = "grok-4.3"
-GROK_URL = "https://api.x.ai/v1/chat/completions"
+# Frases fechadas pelo SpeechBuffer, na ordem em que foram faladas
+buffers: list[np.ndarray] = []
+transcricoes: list[str] = []
 
 ##############################################################################################################
 # VAD E SPEECH BUFFER
-
 # Speech Buffer
 class SpeechBuffer:
     """Monta o áudio de uma frase para o Whisper.
@@ -121,6 +136,7 @@ def _vad_loop(vad, block_queue: queue.Queue, utterance_queue: queue.Queue) -> No
         prob = float(vad(torch.from_numpy(block), SAMPLE_RATE))
         utterance = buffer.push(block, prob >= VAD_THRESHOLD)
         if utterance is not None:
+            buffers.append(utterance)
             utterance_queue.put(utterance)
 
 
@@ -141,6 +157,8 @@ def _whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
             vad_filter=False,
         )
         text = " ".join(segment.text.strip() for segment in segments).strip()
+        transcricoes.append(text)
+        print(f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}", flush=True)
         if text:
             text_queue.put(text)
 
@@ -169,6 +187,7 @@ def _set_flow_state(state: FlowState) -> None:
 
 def _idle_watch() -> None:
     """10 s em ATIVO sem montagem nova devolve o fluxo para IDLE."""
+    global _flow_state, _active_at
     while True:
         with _state_cv:
             # Se o state do fluxo não for ATIVO ou o active_at for None, espera.
@@ -197,8 +216,10 @@ def montar_prompt(
     memoria_curta: list[str] | None = None,
 ) -> str:
     """Junta as partes do pedido. Não lê fila e não muda o estado do fluxo."""
+    _load_env(Path(__file__).with_name(".env"))
+    system = os.environ.get("SYSTEM_PROMPT", "")
     curta = "\n".join(memoria_curta or [])
-    partes = [SYSTEM_PROMPT, memoria_longa, curta, text.strip()]
+    partes = [system, memoria_longa, curta, text.strip()]
     return "\n\n".join(parte for parte in partes if parte)
 
 # Decide se o texto da fila segue ou é descartado.
@@ -249,6 +270,7 @@ def _flow_loop() -> None:
         _set_flow_state(nxt)
 
         # Monta o prompt e coloca na fila
+        print(f'Texto transcrito: {text}')
         prompt_queue.put(montar_prompt(text))
 
         # Printa o texto
@@ -272,10 +294,28 @@ def _load_env(path: Path) -> None:
 def chamar_llm(prompt: str) -> str:
     _load_env(Path(__file__).with_name(".env"))
     api_key = os.environ.get("GROK_API_KEY", "")
+    model = os.environ.get("LLM_MODEL", "")
+    url = os.environ.get("GROK_URL", "")
     if not api_key:
         raise RuntimeError("GROK_API_KEY ausente no .env")
-    print(f'Chamada do modelo e etc')
-    return "Resposta do modelo"
+    if not model or not url:
+        raise RuntimeError("LLM_MODEL ou GROK_URL ausente no .env")
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+    }).encode()
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        data = json.loads(response.read().decode())
+    return data["choices"][0]["message"]["content"].strip()
 
 # Define o estado para ATIVO pós resposta da LLM
 def resposta_terminou() -> None:
@@ -289,6 +329,7 @@ def _llm_loop() -> None:
         if prompt is None:
             return
         try:
+            print(f'Chamando LLM com prompt: {prompt}')
             reply = chamar_llm(prompt) # Chama a LLM e pega a resposta
         except (urllib.error.URLError, TimeoutError, KeyError, RuntimeError) as exc:
             print(f"LLM: {exc}", file=sys.stderr, flush=True)
@@ -304,8 +345,26 @@ def _llm_loop() -> None:
 
 ##############################################################################################################
 # MAIN LOOP
+def _whisper_device() -> str:
+    """Usa a GPU se o CTranslate2 enxergar a placa."""
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            return "cuda"
+    except Exception as exc:
+        print(f"CUDA indisponível para o Whisper: {exc}", file=sys.stderr, flush=True)
+        return "cpu"
+    print(
+        "CUDA indisponível para o Whisper: nenhum dispositivo CUDA encontrado.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return "cpu"
+
+
 def main() -> None:
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    _load_env(Path(__file__).with_name(".env"))
+    device = _whisper_device()
     print(f"Carregando Whisper large-v3-turbo ({device})...", flush=True)
     model = WhisperModel("large-v3-turbo", device=device, compute_type="int8")
     print(f'Modelo carregado com sucesso')
@@ -321,12 +380,16 @@ def main() -> None:
 
     print(f'Iniciando threads de VAD e Whisper...')
     threading.Thread(target=_vad_loop, args=(vad, block_queue, utterance_queue), daemon=True).start()
+    print(f'VAD INICIADA')
     threading.Thread(target=_whisper_loop, args=(model, utterance_queue), daemon=True).start()
+    print(f'Whisper INICIADO')
     printer = threading.Thread(target=_flow_loop, daemon=True)
     printer.start()
+    print(f'Printer INICIADO')
     threading.Thread(target=_llm_loop, daemon=True).start()
+    print(f'LLM INICIADO')
     threading.Thread(target=_idle_watch, daemon=True).start()
-
+    print(f'IDLE WATCH INICIADO')
     # Func para add audio aos block_queue
     def on_audio(indata, _frames, _time_info, status) -> None:
         if status:
@@ -336,7 +399,7 @@ def main() -> None:
     print("Ouvindo. Fale; o texto entra na fila depois de 700 ms de silêncio. Ctrl+C para sair.", flush=True)
     try:
 
-        # Thread do microfone
+        # Thread do microfoneS
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
