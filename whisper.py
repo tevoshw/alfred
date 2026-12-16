@@ -34,6 +34,8 @@ import torch
 from faster_whisper import WhisperModel
 from silero_vad import load_silero_vad
 
+
+# Initial configs
 SAMPLE_RATE = 16_000
 BLOCK_MS = 32
 BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000  # 512, janela do Silero a 16 kHz
@@ -85,8 +87,7 @@ class SpeechBuffer:
             if not is_speech:
                 self._preroll.append(block)  # pré-roll
                 return None
-            self._chunks = list(self._preroll)  # pré-roll + fala
-            self._chunks.append(block)
+            self._chunks = [block]
             self._preroll.clear()
             self._active = True  # fala
             self._silence_ms = 0
@@ -110,8 +111,12 @@ class SpeechBuffer:
         if self._silence_ms < SILENCE_MS:
             return None
 
-        # Se o tempo de fala for menor que 256 ms, retorna None
+        # Se o tempo de fala for menor que 256 ms, descarta e zera o buffer
         if self._speech_ms < MIN_SPEECH_MS:
+            self._chunks = []
+            self._active = False
+            self._silence_ms = 0
+            self._speech_ms = 0
             return None
 
         # Se o silêncio for maior que 700 ms, cola pré-roll + fala + silêncio
@@ -153,12 +158,17 @@ def _whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
         segments, _info = model.transcribe(
             audio,
             language="pt",
-            beam_size=1,
+            beam_size=5,
             vad_filter=False,
+            condition_on_previous_text=False,
         )
         text = " ".join(segment.text.strip() for segment in segments).strip()
         transcricoes.append(text)
-        print(f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}", flush=True)
+        peak = float(np.max(np.abs(audio)))
+        print(
+             f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}",
+             flush=True,
+        )
         if text:
             text_queue.put(text)
 
@@ -180,9 +190,13 @@ _active_at: float | None = None
 def _set_flow_state(state: FlowState) -> None:
     global _flow_state, _active_at
     with _state_cv:
+        if state is _flow_state:
+            return
+        previous = _flow_state
         _flow_state = state
         _active_at = time.monotonic() if state is FlowState.ATIVO else None # Começa a contar o tempo se o state for ATIVO
         _state_cv.notify_all() # Avisa todas as threads que o state mudou
+    # print(f"estado: {previous.value} -> {state.value}", flush=True)
 
 
 def _idle_watch() -> None:
@@ -205,6 +219,7 @@ def _idle_watch() -> None:
             _flow_state = FlowState.IDLE
             _active_at = None
             _state_cv.notify_all()
+            # print("estado: ativo -> idle", flush=True)
 
 
 
@@ -270,11 +285,8 @@ def _flow_loop() -> None:
         _set_flow_state(nxt)
 
         # Monta o prompt e coloca na fila
-        print(f'Texto transcrito: {text}')
         prompt_queue.put(montar_prompt(text))
 
-        # Printa o texto
-        print(text, flush=True)
 
 
 ##############################################################################################################
@@ -329,7 +341,6 @@ def _llm_loop() -> None:
         if prompt is None:
             return
         try:
-            print(f'Chamando LLM com prompt: {prompt}')
             reply = chamar_llm(prompt) # Chama a LLM e pega a resposta
         except (urllib.error.URLError, TimeoutError, KeyError, RuntimeError) as exc:
             print(f"LLM: {exc}", file=sys.stderr, flush=True)
@@ -337,7 +348,7 @@ def _llm_loop() -> None:
 
         # Se teve resposta, printa e define o estado para ATIVO
         if reply:
-            print(reply, flush=True)
+            print(f'ALFRED: {reply}', flush=True)
             resposta_terminou() # Chama para definir o estado para ATIVO
         else:
             print(f'Não teve resposta', file=sys.stderr, flush=True) # Printa se não teve resposta
@@ -365,49 +376,47 @@ def _whisper_device() -> str:
 def main() -> None:
     _load_env(Path(__file__).with_name(".env"))
     device = _whisper_device()
-    print(f"Carregando Whisper large-v3-turbo ({device})...", flush=True)
+    #print(f"Carregando Whisper large-v3-turbo ({device})...", flush=True)
     model = WhisperModel("large-v3-turbo", device=device, compute_type="int8")
-    print(f'Modelo carregado com sucesso')
+    #print(f'Modelo carregado com sucesso')
     vad = load_silero_vad(onnx=True)
-    print(f'VAD carregado com sucesso')
+    #print(f'VAD carregado com sucesso')
 
     # Queue de blocos de 32 ms (pré-roll + fala + silêncio) (que vão pro VAD/Buffer)
     block_queue: queue.Queue = queue.Queue()
 
     # Queue para armazenar os blocos de fala concatenados (indo para o Whisper)
     utterance_queue: queue.Queue = queue.Queue()
-    print(f'Queues  criadas com sucesso')
+    #print(f'Queues  criadas com sucesso')
 
-    print(f'Iniciando threads de VAD e Whisper...')
+    #print(f'Iniciando threads de VAD e Whisper...')
     threading.Thread(target=_vad_loop, args=(vad, block_queue, utterance_queue), daemon=True).start()
-    print(f'VAD INICIADA')
+    #print(f'VAD INICIADA')
     threading.Thread(target=_whisper_loop, args=(model, utterance_queue), daemon=True).start()
-    print(f'Whisper INICIADO')
+    #print(f'Whisper INICIADO')
     printer = threading.Thread(target=_flow_loop, daemon=True)
     printer.start()
-    print(f'Printer INICIADO')
+    #print(f'Printer INICIADO')
     threading.Thread(target=_llm_loop, daemon=True).start()
-    print(f'LLM INICIADO')
+    #print(f'LLM INICIADO')
     threading.Thread(target=_idle_watch, daemon=True).start()
-    print(f'IDLE WATCH INICIADO')
-    # Func para add audio aos block_queue
-    def on_audio(indata, _frames, _time_info, status) -> None:
-        if status:
-            print(status, file=sys.stderr, flush=True)
-        block_queue.put(np.ascontiguousarray(indata[:, 0], dtype=np.float32))
+    # print(f'IDLE WATCH INICIADO')
 
-    print("Ouvindo. Fale; o texto entra na fila depois de 700 ms de silêncio. Ctrl+C para sair.", flush=True)
-    try:
-
-        # Thread do microfoneS
+    def mic_loop() -> None:
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
             dtype="float32",
             blocksize=BLOCK_SAMPLES,
-            callback=on_audio,
-        ):
-            printer.join()
+        ) as stream:
+            while True:
+                block, _overflowed = stream.read(BLOCK_SAMPLES)
+                block_queue.put(np.ascontiguousarray(block[:, 0], dtype=np.float32))
+
+    threading.Thread(target=mic_loop, daemon=True).start()
+    print("Ouvindo. Fale; o texto entra na fila depois de 700 ms de silêncio. Ctrl+C para sair.", flush=True)
+    try:
+        printer.join()
 
     # Se CTRL+C, para o programa    
     except KeyboardInterrupt:
