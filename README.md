@@ -1,0 +1,61 @@
+# Alfred
+
+Assistente de voz da casa. O microfone fica aberto, o Silero decide o que é fala, o Whisper transcreve e um agente com tools responde. O desenho de referência é o `AlfredMain (1).excalidraw`.
+
+![Arquitetura do Alfred](docs/arquitetura-alfred.jpg)
+
+Para subir:
+
+```bash
+python main.py
+```
+
+O processo imprime `Ouvindo...` e sai com Ctrl+C. O modelo de transcrição é o `large-v3-turbo` (faster-whisper, `int8`, GPU se o CUDA estiver visível). A LLM lê `GROK_API_KEY`, `LLM_MODEL` e `GROK_URL` do `.env`.
+
+## Threads e filas
+
+Cada etapa roda na própria thread. O áudio e o texto passam por filas, então o microfone não espera a LLM.
+
+| Thread | O que faz | Entrega em |
+| --- | --- | --- |
+| Microfone | Lê blocos de 32 ms a 16 kHz | fila de blocos |
+| VAD | Silero marca fala; o buffer junta pré-roll, fala e silêncio | fila de frases |
+| Whisper | Transcreve a frase em português | fila de textos |
+| Fluxo | Olha o estado e monta o prompt | fila de prompts |
+| LLM | Chama o agente no thread `alfred` | resposta no terminal |
+| Relógio | Conta os 20 s de `ATIVO` | volta o estado para `IDLE` |
+
+O buffer de fala guarda os últimos 320 ms antes da voz começar. Uma frase fecha depois de 700 ms seguidos sem fala. Abaixo de 256 ms de fala, o áudio é descartado. Enquanto a LLM está em `PROCESSANDO`, o microfone, o VAD e o Whisper continuam; o texto novo espera na fila.
+
+## Estado da conversa
+
+O estado começa em `IDLE`.
+
+- Em `IDLE`, o texto só segue se contiver "alfred". Sem isso, é descartado.
+- Em `ATIVO`, a fala segue direto, sem a palavra de ativação.
+- O texto aceito passa para `PROCESSANDO` e entra na fila de prompts.
+- Enquanto está `PROCESSANDO`, o fluxo não pega outro texto. O relógio de 20 s fica parado.
+- Quando a LLM termina, o estado volta para `ATIVO`.
+- 20 segundos em `ATIVO` sem uma montagem nova devolvem o fluxo para `IDLE`.
+
+## O que a LLM recebe
+
+O checkpointer é uma gaveta em memória, no thread `alfred`. Cada query e cada resposta ficam lá. O state dessa gaveta é o histórico inteiro.
+
+O middleware `wrap_model_call` não apaga essa gaveta. Ele só escolhe a janela que o modelo enxerga nesta chamada:
+
+- se a query anterior foi há menos de 45 minutos, vão os últimos 30 turnos;
+- se passou de 45 minutos, vai só a query nova.
+
+As tools estão em `tools.py`. Todas as da casa recebem cômodo, objeto e ação, e gravam o resultado no dicionário `casa` do processo:
+
+- `luz`: ligar ou desligar;
+- `abertura`: abrir ou fechar (portão, porta);
+- `computador`: ligar, desligar ou reiniciar;
+- `horario`: data e hora atuais.
+
+## O que o desenho marca e o código ainda não faz
+
+O excalidraw já desenha a montagem do prompt com system prompt, memória longa, memória curta de 8 turnos em 1 hora, estado da casa ao vivo e a fala atual sem a palavra "alfred". No código, `montar_prompt` ainda manda o texto transcrito, e a janela de contexto é a do middleware (30 turnos ou 45 minutos).
+
+O desenho também marca um banco SQLite. O histórico do agente hoje é o `InMemorySaver`: existe só enquanto o `main.py` está no ar, e outro processo não lê essa gaveta.
