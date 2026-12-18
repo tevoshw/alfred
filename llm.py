@@ -4,20 +4,21 @@
 import os
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
 # Importa as classes necessárias do langchain
-from langchain_core.messages import RemoveMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents import create_agent
-from langchain.agents.middleware import before_model
+from langchain.agents.middleware import wrap_model_call
 
 # Func de outros arquivos
 from filas import prompt_queue
 from fluxo import FlowState, _load_env, _set_flow_state
+from prompts import SYSTEM_PROMPT
  
 casa: dict[str, bool] = {}
 _casa_lock = threading.Lock()
@@ -28,35 +29,53 @@ _agent_lock = threading.Lock()
 
 # Cria o checkpoint para manter o contexto do thread
 checkpointer = InMemorySaver()
-# Define o número de turnos para manter o contexto do thread
+
+# Define o número de turnos que o modelo enxerga
 TURNOS = 30
+
+# Silêncio que zera a janela enviada ao modelo
+JANELA_S = 45 * 60
+
 # Define o ID do thread
 THREAD_ID = "alfred"
 
-@before_model
-def manter_ultimos_turnos(state: dict):
-    """Apaga do histórico o que ficou antes dos últimos 10 turnos."""
+# Instante da última query e se esta chamada começa do zero
+_ultimo: float | None = None
+_do_zero = False
 
-    # Pega todas as messages do estado
-    messages = state["messages"]
 
-    # Define quais messages são humanos
+@wrap_model_call
+def janela_de_contexto(request, handler):
+    """Manda só os últimos 30 turnos. Depois de 45 min sem query, manda só a atual."""
+
+    # Request é o state completo
+    # Pega as todas as messages do state
+    messages = request.messages
+
+    # Separa as messages humanas
     humanos = [i for i, message in enumerate(messages) if getattr(message, "type", None) == "human"]
 
-    # Se o número de humanos for menor ou igual a TURNOS, retorna o estado sem alterações
-    if len(humanos) <= TURNOS:
-        return {}
-    
-    # Define o corte para o número de turnos
-    corte = humanos[-TURNOS]
+    # Se não houver messages humanas, retorna o state completo
+    if not humanos:
+        return handler(request)
 
-    # Define quais messages serão removidas
-    remover = [
-        RemoveMessage(id=message.id)
-        for message in messages[:corte]
-        if getattr(message, "id", None)
-    ]
-    return {"messages": remover}
+    # Se _do_zero é True, pega a última message humana (query nova)
+    # Ou seja, se ja existir última query e ja passou de 45min
+    if _do_zero:
+        inicio = humanos[-1]
+
+    # Se o número de messages humanas é maior que o número de turnos, pega o último turno
+    # Ou seja, se a ultima mensagem foi dentro do intervalo de 45min, mas passamos de 30 mensagens no geral
+    elif len(humanos) > TURNOS:
+        inicio = humanos[-TURNOS]
+    
+    # Pega da primeira message humana até a última
+    # Se não tiver passado de 45min e nem 30 mensagens, pega todas as messages humanas
+    else:
+        inicio = 0
+
+    # Pega as messages do estado, a partir do índice de inicio
+    return handler(request.override(messages=messages[inicio:]))
 
 
 @tool
@@ -112,8 +131,9 @@ def _get_agent():
         _agent = create_agent(
             llm,
             tools=[horario],
+            middleware=[janela_de_contexto],
             checkpointer=checkpointer,
-            middleware=[manter_ultimos_turnos],
+            system_prompt=SYSTEM_PROMPT,
         )
 
         # Retorna o agente
@@ -122,6 +142,16 @@ def _get_agent():
 
 def chamar_llm(prompt: str) -> str:
     """Chama o agente com o prompt."""
+    global _ultimo, _do_zero
+
+    # Começa a contar o tempo de silêncio
+    agora = time.monotonic() # 100
+
+    # Verifica se o tempo de silêncio é maior que a janela de contexto
+    _do_zero = _ultimo is not None and agora - _ultimo > JANELA_S # 100 - 40 == 60 > 45
+
+    # Atualiza o tempo de silêncio
+    _ultimo = agora # 40
 
     # Chama o agente, colocando no thread ID, para manter o contexto do thread
     result = _get_agent().invoke(

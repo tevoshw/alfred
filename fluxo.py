@@ -41,7 +41,7 @@ def _set_flow_state(state: FlowState) -> None:
         _flow_state = state
         _active_at = time.monotonic() if state is FlowState.ATIVO else None
         _state_cv.notify_all()
-        print(f"estado: {previous.value} -> {state.value}", flush=True)
+        # print(f"estado: {previous.value} -> {state.value}", flush=True)
 
 
 def idle_watch() -> None:
@@ -61,7 +61,7 @@ def idle_watch() -> None:
             _flow_state = FlowState.IDLE
             _active_at = None
             _state_cv.notify_all()
-            print("estado: ativo -> idle", flush=True)
+            # print("estado: ativo -> idle", flush=True)
 
 
 def montar_prompt(
