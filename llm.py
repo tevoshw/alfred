@@ -5,11 +5,9 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime
 from pathlib import Path
 
 # Importa as classes necessárias do langchain
-from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents import create_agent
@@ -19,9 +17,8 @@ from langchain.agents.middleware import wrap_model_call
 from filas import prompt_queue
 from fluxo import FlowState, _load_env, _set_flow_state
 from prompts import SYSTEM_PROMPT
- 
-casa: dict[str, bool] = {}
-_casa_lock = threading.Lock()
+from tools import abertura, computador, horario, luz
+
 # Define o agente
 _agent = None
 # Define o lock do agente
@@ -78,12 +75,6 @@ def janela_de_contexto(request, handler):
     return handler(request.override(messages=messages[inicio:]))
 
 
-@tool
-def horario() -> str:
-    """Diz a data e a hora atuais."""
-    return datetime.now().strftime("%d/%m/%Y %H:%M")
-
-
 # Função para chamar API GROK
 def _grok_base_url(url: str) -> str:
     url = url.rstrip("/")
@@ -130,7 +121,7 @@ def _get_agent():
         # Cria o agente
         _agent = create_agent(
             llm,
-            tools=[horario],
+            tools=[horario, luz, abertura, computador],
             middleware=[janela_de_contexto],
             checkpointer=checkpointer,
             system_prompt=SYSTEM_PROMPT,
