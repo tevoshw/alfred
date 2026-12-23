@@ -110,26 +110,42 @@ def _get_agent():
         return _agent
 
 
-def chamar_llm(prompt: str) -> str:
-    """Chama o agente com o prompt."""
-    marcar_query()
-
-    # Chama o agente, colocando no thread ID, para manter o contexto do thread
-    result = _get_agent().invoke(
-        {"messages": [("user", prompt)]},
-        config={"configurable": {"thread_id": THREAD_ID}},
-    )
-
-    # Pega o conteúdo da última mensagem
-    content = result["messages"][-1].content
-
-    # Se o conteúdo for uma lista, concatena as partes
+def _texto_do_pedaco(content) -> str:
     if isinstance(content, list):
-        content = "".join(
+        return "".join(
             part.get("text", "") if isinstance(part, dict) else str(part)
             for part in content
         )
-    return str(content).strip()
+    return str(content) if content else ""
+
+
+def chamar_llm(prompt: str) -> str:
+    """Chama o agente e imprime a resposta enquanto ela chega."""
+    marcar_query()
+
+    partes: list[str] = []
+    comecou = False
+    for token, _meta in _get_agent().stream(
+        {"messages": [("user", prompt)]},
+        config={"configurable": {"thread_id": THREAD_ID}},
+        stream_mode="messages",
+    ):
+        if getattr(token, "type", None) not in ("ai", "AIMessageChunk"):
+            continue
+        if getattr(token, "tool_call_chunks", None) or getattr(token, "tool_calls", None):
+            continue
+        texto = _texto_do_pedaco(token.content)
+        if not texto:
+            continue
+        if not comecou:
+            print("ALFRED: ", end="", flush=True)
+            comecou = True
+        print(texto, end="", flush=True)
+        partes.append(texto)
+
+    if comecou:
+        print(flush=True)
+    return "".join(partes).strip()
 
 # Se o modelo respondeu, coloca o estado como ativo
 def resposta_terminou() -> None:
@@ -152,7 +168,6 @@ def llm_loop() -> None:
 
         # Se o agente respondeu, coloca o estado como ativo
         if reply:
-            print(f"ALFRED: {reply}", flush=True)
             resposta_terminou()
         else:
             print("Não teve resposta", file=sys.stderr, flush=True)
