@@ -23,6 +23,7 @@ Cada etapa roda na própria thread. O áudio e o texto passam por filas, então 
 | Whisper | Transcreve a frase em português | fila de textos |
 | Fluxo | Olha o estado e monta o prompt | fila de prompts |
 | LLM | Chama o agente no thread `alfred` | resposta no terminal |
+| Resumo IDLE | A cada 50 itens, resume `falas_idle` | o resumo volta para a lista |
 | Relógio | Conta os 20 s de `ATIVO` | volta o estado para `IDLE` |
 
 O buffer de fala guarda os últimos 320 ms antes da voz começar. Uma frase fecha depois de 700 ms seguidos sem fala. Abaixo de 256 ms de fala, o áudio é descartado. Enquanto a LLM está em `PROCESSANDO`, o microfone, o VAD e o Whisper continuam; o texto novo espera na fila.
@@ -31,7 +32,7 @@ O buffer de fala guarda os últimos 320 ms antes da voz começar. Uma frase fech
 
 O estado começa em `IDLE`.
 
-- Em `IDLE`, o texto só segue se contiver "alfred". Sem isso, é descartado.
+- Em `IDLE`, o texto só segue se contiver "alfred". Sem isso, a frase fica em `falas_idle` e não vai para o agente. A cada 50 itens, uma thread própria resume o bloco e o resumo passa a contar como um item. Cabem mais 49 falas antes do próximo resumo.
 - Em `ATIVO`, a fala segue direto, sem a palavra de ativação.
 - O texto aceito passa para `PROCESSANDO` e entra na fila de prompts.
 - Enquanto está `PROCESSANDO`, o fluxo não pega outro texto. O relógio de 20 s fica parado.
@@ -42,10 +43,12 @@ O estado começa em `IDLE`.
 
 O checkpointer é uma gaveta em memória, no thread `alfred`. Cada query e cada resposta ficam lá. O state dessa gaveta é o histórico inteiro.
 
+Na ativação, o `before_agent` lê `falas_idle`. Se houver falas, o mesmo `ChatOpenAI` do agente resume o bloco, fora do agente. O resumo entra no state antes da query e a lista é esvaziada. Se o resumo falhar, a lista permanece e a query segue sem ele. Se a lista estiver vazia, nada muda.
+
 O middleware `wrap_model_call` não apaga essa gaveta. Ele só escolhe a janela que o modelo enxerga nesta chamada:
 
 - se a query anterior foi há menos de 45 minutos, vão os últimos 30 turnos;
-- se passou de 45 minutos, vai só a query nova.
+- se passou de 45 minutos, vai só a query nova, junto com o resumo do `IDLE` quando essa ativação tiver um.
 
 As tools estão em `tools.py`. Todas as da casa recebem cômodo, objeto e ação, e gravam o resultado no dicionário `casa` do processo:
 

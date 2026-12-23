@@ -30,7 +30,7 @@ from faster_whisper import WhisperModel
 from silero_vad import load_silero_vad
 
 from fluxo import _load_env, flow_loop, idle_watch
-from llm import llm_loop
+from llm import llm_loop, resumo_idle_loop
 from vad import BLOCK_SAMPLES, SAMPLE_RATE, vad_loop
 from whisper import whisper_device, whisper_loop
 
@@ -57,6 +57,7 @@ def main() -> None:
     printer = threading.Thread(target=flow_loop, daemon=True)
     printer.start()
     threading.Thread(target=llm_loop, daemon=True).start()
+    threading.Thread(target=resumo_idle_loop, daemon=True).start()
     threading.Thread(target=idle_watch, daemon=True).start()
 
     def mic_loop() -> None:

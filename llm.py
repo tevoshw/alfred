@@ -11,11 +11,16 @@ from pathlib import Path
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents import create_agent
-from langchain.agents.middleware import wrap_model_call
 
 # Func de outros arquivos
-from filas import prompt_queue
+from filas import (
+    concluir_resumo_idle,
+    esperar_bloco_idle,
+    falhar_resumo_idle,
+    prompt_queue,
+)
 from fluxo import FlowState, _load_env, _set_flow_state
+from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resumir_falas
 from prompts import SYSTEM_PROMPT
 from tools import abertura, computador, horario, luz
 
@@ -27,52 +32,8 @@ _agent_lock = threading.Lock()
 # Cria o checkpoint para manter o contexto do thread
 checkpointer = InMemorySaver()
 
-# Define o número de turnos que o modelo enxerga
-TURNOS = 30
-
-# Silêncio que zera a janela enviada ao modelo
-JANELA_S = 45 * 60
-
 # Define o ID do thread
 THREAD_ID = "alfred"
-
-# Instante da última query e se esta chamada começa do zero
-_ultimo: float | None = None
-_do_zero = False
-
-
-@wrap_model_call
-def janela_de_contexto(request, handler):
-    """Manda só os últimos 30 turnos. Depois de 45 min sem query, manda só a atual."""
-
-    # Request é o state completo
-    # Pega as todas as messages do state
-    messages = request.messages
-
-    # Separa as messages humanas
-    humanos = [i for i, message in enumerate(messages) if getattr(message, "type", None) == "human"]
-
-    # Se não houver messages humanas, retorna o state completo
-    if not humanos:
-        return handler(request)
-
-    # Se _do_zero é True, pega a última message humana (query nova)
-    # Ou seja, se ja existir última query e ja passou de 45min
-    if _do_zero:
-        inicio = humanos[-1]
-
-    # Se o número de messages humanas é maior que o número de turnos, pega o último turno
-    # Ou seja, se a ultima mensagem foi dentro do intervalo de 45min, mas passamos de 30 mensagens no geral
-    elif len(humanos) > TURNOS:
-        inicio = humanos[-TURNOS]
-    
-    # Pega da primeira message humana até a última
-    # Se não tiver passado de 45min e nem 30 mensagens, pega todas as messages humanas
-    else:
-        inicio = 0
-
-    # Pega as messages do estado, a partir do índice de inicio
-    return handler(request.override(messages=messages[inicio:]))
 
 
 # Função para chamar API GROK
@@ -84,45 +45,63 @@ def _grok_base_url(url: str) -> str:
     return url
 
 
+def _criar_llm() -> ChatOpenAI:
+    _load_env(Path(__file__).with_name(".env"))
+    api_key = os.environ.get("GROK_API_KEY", "")
+    model = os.environ.get("LLM_MODEL", "")
+    url = os.environ.get("GROK_URL", "")
+    if not api_key:
+        raise RuntimeError("GROK_API_KEY ausente no .env")
+    if not model or not url:
+        raise RuntimeError("LLM_MODEL ou GROK_URL ausente no .env")
+    return ChatOpenAI(
+        model=model,
+        api_key=api_key,
+        base_url=_grok_base_url(url),
+        timeout=120,
+    )
+
+
+def resumo_idle_loop() -> None:
+    """A cada 50 itens do IDLE, troca o bloco por um resumo."""
+    llm = _criar_llm()
+    while True:
+        bloco = esperar_bloco_idle()
+        try:
+            resumo = resumir_falas(llm, bloco)
+        except Exception as exc:
+            print(f"Resumo IDLE: {exc}", file=sys.stderr, flush=True)
+            falhar_resumo_idle()
+            time.sleep(2)
+            continue
+        if not resumo:
+            falhar_resumo_idle()
+            time.sleep(2)
+            continue
+        # print(f"RESUMO IDLE: {resumo}", flush=True)
+        concluir_resumo_idle(bloco, resumo)
+
+
 # Função para criar o agente
 def _get_agent():
     """Um agente só, reutilizado. As tools rodam nesta mesma thread da LLM."""
     global _agent
-    
+
     # Trava a thread para evitar concorrência
     with _agent_lock:
 
         # Se o agente já foi criado, retorna ele
         if _agent is not None:
             return _agent
-        
-        # Carrega as variáveis de ambiente
-        _load_env(Path(__file__).with_name(".env"))
 
-        # Pega as chaves da API GROK
-        api_key = os.environ.get("GROK_API_KEY", "")
-        model = os.environ.get("LLM_MODEL", "")
-        url = os.environ.get("GROK_URL", "")
-
-        # Verifica se as chaves estão presentes
-        if not api_key:
-            raise RuntimeError("GROK_API_KEY ausente no .env")
-        if not model or not url:
-            raise RuntimeError("LLM_MODEL ou GROK_URL ausente no .env")
-        
         # Cria o LLM
-        llm = ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=_grok_base_url(url),
-            timeout=120,
-        )
+        llm = _criar_llm()
 
         # Cria o agente
         _agent = create_agent(
             llm,
             tools=[horario, luz, abertura, computador],
-            middleware=[janela_de_contexto],
+            middleware=[criar_resumo_idle(llm), janela_de_contexto],
             checkpointer=checkpointer,
             system_prompt=SYSTEM_PROMPT,
         )
@@ -133,16 +112,7 @@ def _get_agent():
 
 def chamar_llm(prompt: str) -> str:
     """Chama o agente com o prompt."""
-    global _ultimo, _do_zero
-
-    # Começa a contar o tempo de silêncio
-    agora = time.monotonic() # 100
-
-    # Verifica se o tempo de silêncio é maior que a janela de contexto
-    _do_zero = _ultimo is not None and agora - _ultimo > JANELA_S # 100 - 40 == 60 > 45
-
-    # Atualiza o tempo de silêncio
-    _ultimo = agora # 40
+    marcar_query()
 
     # Chama o agente, colocando no thread ID, para manter o contexto do thread
     result = _get_agent().invoke(

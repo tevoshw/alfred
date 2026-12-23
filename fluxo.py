@@ -6,7 +6,7 @@ import threading
 from enum import Enum
 from pathlib import Path
 
-from filas import prompt_queue, text_queue
+from filas import guardar_fala_idle, prompt_queue, text_queue
 
 
 class FlowState(Enum):
@@ -41,7 +41,7 @@ def _set_flow_state(state: FlowState) -> None:
         _flow_state = state
         _active_at = time.monotonic() if state is FlowState.ATIVO else None
         _state_cv.notify_all()
-        # print(f"estado: {previous.value} -> {state.value}", flush=True)
+        print(f"estado: {previous.value} -> {state.value}", flush=True)
 
 
 def idle_watch() -> None:
@@ -61,7 +61,7 @@ def idle_watch() -> None:
             _flow_state = FlowState.IDLE
             _active_at = None
             _state_cv.notify_all()
-            # print("estado: ativo -> idle", flush=True)
+            print("estado: ativo -> idle", flush=True)
 
 
 def montar_prompt(
@@ -107,6 +107,7 @@ def flow_loop() -> None:
 
         nxt = decidir_fluxo(_flow_state_now(), text)
         if nxt is None:
+            guardar_fala_idle(text)
             continue
 
         _set_flow_state(nxt)
