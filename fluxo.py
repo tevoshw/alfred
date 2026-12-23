@@ -6,6 +6,7 @@ import threading
 from enum import Enum
 from pathlib import Path
 
+from banco import registrar
 from filas import guardar_fala_idle, prompt_queue, text_queue
 
 
@@ -19,6 +20,7 @@ IDLE_AFTER_S = 20
 _state_cv = threading.Condition()
 _flow_state = FlowState.IDLE
 _active_at: float | None = None
+_pedido_idle = False
 
 
 def _load_env(path: Path) -> None:
@@ -42,6 +44,22 @@ def _set_flow_state(state: FlowState) -> None:
         _active_at = time.monotonic() if state is FlowState.ATIVO else None
         _state_cv.notify_all()
         print(f"estado: {previous.value} -> {state.value}", flush=True)
+
+
+def pedir_idle() -> None:
+    """Marca que o Alfred deve voltar para IDLE depois da resposta."""
+    global _pedido_idle
+    with _state_cv:
+        _pedido_idle = True
+
+
+def consumir_pedido_idle() -> bool:
+    """Lê e zera o pedido de voltar para IDLE."""
+    global _pedido_idle
+    with _state_cv:
+        pedido = _pedido_idle
+        _pedido_idle = False
+        return pedido
 
 
 def idle_watch() -> None:
@@ -111,4 +129,5 @@ def flow_loop() -> None:
             continue
 
         _set_flow_state(nxt)
-        prompt_queue.put(montar_prompt(text))
+        registrar("user", "pergunta", nxt.value, text)
+        prompt_queue.put((montar_prompt(text), text))
