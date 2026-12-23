@@ -29,10 +29,12 @@ import torch
 from faster_whisper import WhisperModel
 from silero_vad import load_silero_vad
 
+from pywebrtc_audio import AudioProcessor
+
 from banco import iniciar_banco
 from fluxo import _load_env, flow_loop, idle_watch
 from llm import llm_loop, resumo_idle_loop
-from tts import tts_loop
+from tts import ler_referencia, marcar_saida_externa, tts_loop
 from vad import BLOCK_SAMPLES, SAMPLE_RATE, vad_loop
 from whisper import whisper_device, whisper_loop
 
@@ -60,29 +62,36 @@ def main() -> None:
     printer = threading.Thread(target=flow_loop, daemon=True)
     printer.start()
     threading.Thread(target=llm_loop, daemon=True).start()
-    threading.Thread(target=tts_loop, daemon=True).start()
     threading.Thread(target=resumo_idle_loop, daemon=True).start()
     threading.Thread(target=idle_watch, daemon=True).start()
 
-    def mic_loop() -> None:
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            blocksize=BLOCK_SAMPLES,
-        ) as stream:
-            while True:
-                block, _overflowed = stream.read(BLOCK_SAMPLES)
-                block_queue.put(np.ascontiguousarray(block[:, 0], dtype=np.float32))
+    marcar_saida_externa()
+    aec = AudioProcessor(sample_rate=SAMPLE_RATE, echo_cancellation=True)
 
-    # Cria a thread do microfone
-    threading.Thread(target=mic_loop, daemon=True).start() 
+    def audio_callback(indata, outdata, frames, _time, _status) -> None:
+        far = ler_referencia(frames)
+        outdata[:, 0] = far
+        near = np.ascontiguousarray(indata[:, 0], dtype=np.float32)
+        clean = aec.process(near, far)
+        block_queue.put(np.ascontiguousarray(clean, dtype=np.float32))
+
+    stream = sd.Stream(
+        samplerate=SAMPLE_RATE,
+        channels=1,
+        dtype="float32",
+        blocksize=BLOCK_SAMPLES,
+        callback=audio_callback,
+    )
+    stream.start()
+    threading.Thread(target=tts_loop, daemon=True).start()
     print("Ouvindo. Fale; o texto entra na fila depois de 700 ms de silêncio. Ctrl+C para sair.", flush=True)
     try:
         printer.join()
     except KeyboardInterrupt:
         print(flush=True)
     finally:
+        stream.stop()
+        stream.close()
         block_queue.put(None)
 
 

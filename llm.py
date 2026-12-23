@@ -34,7 +34,7 @@ from fluxo import (
 from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resumir_falas
 from prompts import SYSTEM_PROMPT
 from tools import abertura, computador, dormir, horario, luz
-from tts import enfileirar_fala, esperar_tts
+from tts import enfileirar_fala, esperar_tts, marcar_resposta
 
 # Define o agente
 _agent = None
@@ -248,6 +248,7 @@ def chamar_llm(prompt: str) -> str:
 
 def _falar_resposta(texto: str) -> None:
     """Manda a resposta final ao TTS, frase a frase."""
+    marcar_resposta(texto)
     frases, resto = _fechar_frases(texto)
     for frase in frases:
         enfileirar_fala(frase)

@@ -9,7 +9,7 @@ from faster_whisper import WhisperModel
 from banco import registrar
 from filas import text_queue, transcricoes
 from fluxo import _flow_state_now
-from tts import tts_ocupado
+from tts import parece_eco
 from vad import SAMPLE_RATE
 
 
@@ -37,8 +37,6 @@ def whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
         if audio is None:
             text_queue.put(None)
             return
-        if tts_ocupado():
-            continue
         segments, _info = model.transcribe(
             audio,
             language="pt",
@@ -47,7 +45,7 @@ def whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
             condition_on_previous_text=False,
         )
         text = " ".join(segment.text.strip() for segment in segments).strip()
-        if tts_ocupado():
+        if parece_eco(text):
             continue
         transcricoes.append(text)
         print(
