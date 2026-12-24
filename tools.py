@@ -5,6 +5,8 @@ from datetime import datetime
 
 from langchain_core.tools import tool
 
+from fluxo import pedir_idle
+
 casa: dict[str, bool] = {}
 _casa_lock = threading.Lock()
 
@@ -49,3 +51,13 @@ def computador(comodo: str, objeto: str, acao: str) -> str:
         casa[chave] = acao != "desligar"
     estado = {"ligar": "ligado", "desligar": "desligado", "reiniciar": "reiniciado"}[acao]
     return f"{objeto} do {comodo} {estado}."
+
+
+@tool
+def dormir() -> str:
+    """Encerra a conversa e faz o Alfred voltar a dormir.
+    Use só quando a pessoa quiser dispensar o Alfred, por exemplo
+    'pode dormir', 'tchau', 'era só isso' ou 'pode descansar'.
+    Não use para luz, porta, portão ou computador."""
+    pedir_idle()
+    return "Pedido para voltar a dormir registrado."

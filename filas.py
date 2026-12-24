@@ -9,7 +9,7 @@ import numpy as np
 text_queue: queue.Queue[str | None] = queue.Queue()
 
 # Prompts já montados, prontos para a LLM.
-prompt_queue: queue.Queue[str | None] = queue.Queue()
+prompt_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
 
 # Frases fechadas pelo SpeechBuffer, na ordem em que foram faladas.
 buffers: list[np.ndarray] = []

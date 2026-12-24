@@ -8,7 +8,9 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langchain.agents.middleware import before_agent, wrap_model_call
 
+from banco import registrar
 from filas import iniciar_ativacao_idle, terminar_ativacao_idle
+from fluxo import _flow_state_now
 from prompts import RESUMO_IDLE
 
 # Define o número de turnos que o modelo enxerga
@@ -108,7 +110,8 @@ def criar_resumo_idle(llm: ChatOpenAI):
             terminar_ativacao_idle(False)
             return None
 
-        # print(f"RESUMO IDLE: {resumo}", flush=True)
+        print(f"RESUMO IDLE: {resumo}", flush=True)
+        registrar("resumo", "resumo", _flow_state_now().value, resumo)
         terminar_ativacao_idle(True)
 
         atual = state["messages"][-1]
