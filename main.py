@@ -32,6 +32,7 @@ from silero_vad import load_silero_vad
 from pywebrtc_audio import AudioProcessor
 
 from banco import iniciar_banco
+from google_agenda import preparar_agenda
 from fluxo import _load_env, flow_loop, idle_watch
 from llm import llm_loop, resumo_idle_loop
 from tts import ler_referencia, marcar_saida_externa, tts_loop
@@ -108,6 +109,7 @@ def _aec_loop(
 def main() -> None:
     _load_env(Path(__file__).with_name(".env"))
     iniciar_banco()
+    preparar_agenda()
 
     # Define o device
     device = whisper_device()

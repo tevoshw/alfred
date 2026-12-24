@@ -33,7 +33,19 @@ from fluxo import (
 )
 from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resumir_falas
 from prompts import SYSTEM_PROMPT
-from tools import abertura, computador, dormir, horario, luz
+from google_agenda import marcar_resumo_hoje, texto_resumo_hoje
+from tools import (
+    abertura,
+    add_event,
+    add_weekly,
+    computador,
+    delete_event,
+    dormir,
+    horario,
+    list_day,
+    luz,
+    update_event,
+)
 from tts import enfileirar_fala, esperar_tts, marcar_resposta
 
 # Define o agente
@@ -113,7 +125,18 @@ def _get_agent():
         # Cria o agente
         _agent = create_agent(
             llm,
-            tools=[horario, luz, abertura, computador, dormir],
+            tools=[
+                horario,
+                luz,
+                abertura,
+                computador,
+                dormir,
+                add_weekly,
+                add_event,
+                list_day,
+                update_event,
+                delete_event,
+            ],
             middleware=[criar_resumo_idle(llm), janela_de_contexto],
             checkpointer=checkpointer,
             system_prompt=SYSTEM_PROMPT,
@@ -176,18 +199,33 @@ def _gravar_tool_calls(vistos: set[str], pendentes: dict[str, dict]) -> None:
         )
 
 
-def chamar_llm(prompt: str, thread_id: str = THREAD_ID) -> str:
+def _fechar_frases(buffer: str) -> tuple[list[str], str]:
+    """Separa frases fechadas por . ? ! e devolve o resto."""
+    frases: list[str] = []
+    atual: list[str] = []
+    for ch in buffer:
+        atual.append(ch)
+        if ch in ".?!":
+            frase = "".join(atual).strip()
+            if frase:
+                frases.append(frase)
+            atual = []
+    return frases, "".join(atual)
+
+
+def chamar_llm(prompt: str) -> str:
     """Chama o agente e imprime a resposta enquanto ela chega."""
     marcar_query()
 
     partes: list[str] = []
+    frase_atual = ""
     comecou = False
     tools_vistas: set[str] = set()
     tools_pendentes: dict[str, dict] = {}
     resultados_vistos: set[str] = set()
     for token, meta in _get_agent().stream(
         {"messages": [("user", prompt)]},
-        config={"configurable": {"thread_id": thread_id}},
+        config={"configurable": {"thread_id": THREAD_ID}},
         stream_mode="messages",
     ):
         node = meta.get("langgraph_node")
@@ -232,9 +270,13 @@ def chamar_llm(prompt: str, thread_id: str = THREAD_ID) -> str:
 
 
 def _falar_resposta(texto: str) -> None:
-    """Manda a resposta final ao TTS de uma vez, para a entonação não recomeçar."""
+    """Manda a resposta final ao TTS, frase a frase."""
     marcar_resposta(texto)
-    enfileirar_fala(texto)
+    frases, resto = _fechar_frases(texto)
+    for frase in frases:
+        enfileirar_fala(frase)
+    if resto.strip():
+        enfileirar_fala(resto)
 
 
 def _drenar_textos() -> list[str] | None:
@@ -297,6 +339,12 @@ def llm_loop() -> None:
 
         if reply:
             registrar("alfred", "resposta", _flow_state_now().value, reply)
+            resumo = texto_resumo_hoje()
+            if resumo:
+                print(f"ALFRED: {resumo}", flush=True)
+                _falar_resposta(resumo)
+                esperar_tts()
+                marcar_resumo_hoje()
             _falar_resposta(reply)
             esperar_tts()
             resposta_terminou()
