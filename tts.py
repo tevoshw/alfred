@@ -1,22 +1,25 @@
 """Fila e playback da resposta do Alfred com o Grok TTS."""
 
+import base64
+import json
 import os
 import queue
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 
 import numpy as np
-import requests
 import sounddevice as sd
+from websockets.sync.client import connect
 
 from fluxo import _load_env
 
-VOZ = "zagan"
+VOZ = "altair"
 IDIOMA = "pt-BR"
-TTS_RATE = 24000
-PLAYBACK_RATE = 16000
+TTS_RATE = 48000
+PLAYBACK_RATE = 48000
 SAMPLE_RATE = TTS_RATE
 
 tts_queue: queue.Queue[str | None] = queue.Queue()
@@ -32,11 +35,32 @@ _saida_local_iniciada = False
 _ultima_resposta = ""
 
 
-def _tts_url() -> str:
+def _tts_http_url() -> str:
     url = os.environ.get("GROK_URL", "https://api.x.ai/v1/chat/completions").rstrip("/")
     if url.endswith("/chat/completions"):
         url = url[: -len("/chat/completions")]
     return url.rstrip("/") + "/tts"
+
+
+def _tts_ws_url() -> str:
+    http = _tts_http_url()
+    if http.startswith("https://"):
+        base = "wss://" + http[len("https://") :]
+    elif http.startswith("http://"):
+        base = "ws://" + http[len("http://") :]
+    else:
+        base = http
+    query = urlencode(
+        {
+            "language": IDIOMA,
+            "voice": VOZ,
+            "codec": "pcm",
+            "sample_rate": str(TTS_RATE),
+            "optimize_streaming_latency": "0",
+            "text_normalization": "true",
+        }
+    )
+    return f"{base}?{query}"
 
 
 def tts_ocupado() -> bool:
@@ -82,16 +106,13 @@ def parece_eco(texto: str) -> bool:
     return ouvido in falado or falado in ouvido
 
 
-def _reamostrar_16k(audio_i16: np.ndarray) -> np.ndarray:
-    if audio_i16.size == 0:
-        return np.zeros(0, dtype=np.float32)
-    origem = audio_i16.astype(np.float32) / 32768.0
-    n_dst = int(round(origem.size * PLAYBACK_RATE / TTS_RATE))
-    if n_dst <= 0:
-        return np.zeros(0, dtype=np.float32)
-    x_old = np.linspace(0.0, 1.0, origem.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, n_dst, endpoint=False)
-    return np.interp(x_new, x_old, origem).astype(np.float32)
+def _anexar_pcm(pcm: bytes) -> None:
+    if not pcm:
+        return
+    audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    global _play_buf
+    with _play_lock:
+        _play_buf = np.concatenate([_play_buf, audio])
 
 
 def ler_referencia(n: int) -> np.ndarray:
@@ -119,14 +140,15 @@ def _garantir_saida_local() -> None:
     _saida_local_iniciada = True
 
     def _loop() -> None:
+        bloco = PLAYBACK_RATE // 100
         with sd.OutputStream(
             samplerate=PLAYBACK_RATE,
             channels=1,
             dtype="float32",
-            blocksize=512,
+            blocksize=bloco,
         ) as stream:
             while True:
-                stream.write(ler_referencia(512).reshape(-1, 1))
+                stream.write(ler_referencia(bloco).reshape(-1, 1))
 
     threading.Thread(target=_loop, daemon=True).start()
 
@@ -137,33 +159,29 @@ def falar(texto: str) -> None:
     if not api_key:
         raise RuntimeError("GROK_API_KEY ausente no .env")
 
-    response = requests.post(
-        _tts_url(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "text": texto,
-            "voice_id": VOZ,
-            "language": IDIOMA,
-            "output_format": {
-                "codec": "pcm",
-                "sample_rate": TTS_RATE,
-            },
-        },
-        timeout=120,
-    )
-    if not response.ok:
-        raise RuntimeError(f"TTS {response.status_code}: {response.text}")
-    if not response.content:
-        raise RuntimeError("TTS devolveu áudio vazio.")
-
-    audio = _reamostrar_16k(np.frombuffer(response.content, dtype=np.int16))
-    global _play_buf
-    with _play_lock:
-        _play_buf = np.concatenate([_play_buf, audio])
     _garantir_saida_local()
+    resto = b""
+    with connect(
+        _tts_ws_url(),
+        additional_headers={"Authorization": f"Bearer {api_key}"},
+        open_timeout=30,
+        close_timeout=5,
+    ) as ws:
+        ws.send(json.dumps({"type": "text.delta", "delta": texto}))
+        ws.send(json.dumps({"type": "text.done"}))
+        while True:
+            evento = json.loads(ws.recv(timeout=120))
+            tipo = evento.get("type")
+            if tipo == "audio.delta":
+                resto += base64.b64decode(evento.get("delta") or "")
+                n = len(resto) - (len(resto) % 2)
+                if n:
+                    _anexar_pcm(resto[:n])
+                    resto = resto[n:]
+            elif tipo == "audio.done":
+                break
+            elif tipo == "error":
+                raise RuntimeError(evento.get("message") or "erro no TTS")
     while not _buffer_vazio():
         time.sleep(0.01)
 

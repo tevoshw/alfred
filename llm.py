@@ -176,33 +176,18 @@ def _gravar_tool_calls(vistos: set[str], pendentes: dict[str, dict]) -> None:
         )
 
 
-def _fechar_frases(buffer: str) -> tuple[list[str], str]:
-    """Separa frases fechadas por . ? ! e devolve o resto."""
-    frases: list[str] = []
-    atual: list[str] = []
-    for ch in buffer:
-        atual.append(ch)
-        if ch in ".?!":
-            frase = "".join(atual).strip()
-            if frase:
-                frases.append(frase)
-            atual = []
-    return frases, "".join(atual)
-
-
-def chamar_llm(prompt: str) -> str:
+def chamar_llm(prompt: str, thread_id: str = THREAD_ID) -> str:
     """Chama o agente e imprime a resposta enquanto ela chega."""
     marcar_query()
 
     partes: list[str] = []
-    frase_atual = ""
     comecou = False
     tools_vistas: set[str] = set()
     tools_pendentes: dict[str, dict] = {}
     resultados_vistos: set[str] = set()
     for token, meta in _get_agent().stream(
         {"messages": [("user", prompt)]},
-        config={"configurable": {"thread_id": THREAD_ID}},
+        config={"configurable": {"thread_id": thread_id}},
         stream_mode="messages",
     ):
         node = meta.get("langgraph_node")
@@ -247,13 +232,9 @@ def chamar_llm(prompt: str) -> str:
 
 
 def _falar_resposta(texto: str) -> None:
-    """Manda a resposta final ao TTS, frase a frase."""
+    """Manda a resposta final ao TTS de uma vez, para a entonação não recomeçar."""
     marcar_resposta(texto)
-    frases, resto = _fechar_frases(texto)
-    for frase in frases:
-        enfileirar_fala(frase)
-    if resto.strip():
-        enfileirar_fala(resto)
+    enfileirar_fala(texto)
 
 
 def _drenar_textos() -> list[str] | None:
