@@ -36,6 +36,9 @@ _ultima_resposta = ""
 _geracao = 0
 _corte = False
 _em_falar = False
+_destino = "pc"
+_remoto_pcm = bytearray()
+_remoto_lock = threading.Lock()
 
 
 def _tts_http_url() -> str:
@@ -84,6 +87,23 @@ def _marcar_falando(valor: bool) -> None:
         _falando = valor
 
 
+def definir_destino(destino: str) -> None:
+    """Escolhe se a próxima fala sai no PC ou fica guardada para um celular."""
+    global _destino
+    _destino = destino or "pc"
+    with _remoto_lock:
+        _remoto_pcm.clear()
+
+
+def destino_atual() -> str:
+    return _destino
+
+
+def pcm_remoto() -> bytes:
+    with _remoto_lock:
+        return bytes(_remoto_pcm)
+
+
 def marcar_saida_externa() -> None:
     """O duplex do main.py passa a consumir o buffer de playback."""
     global _saida_externa
@@ -121,6 +141,10 @@ def _playback_cortado(geracao: int) -> bool:
 
 def _anexar_pcm(pcm: bytes, geracao: int) -> None:
     if not pcm or _playback_cortado(geracao):
+        return
+    if _destino != "pc":
+        with _remoto_lock:
+            _remoto_pcm.extend(pcm)
         return
     audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
     global _play_buf
@@ -179,7 +203,8 @@ def falar(texto: str) -> None:
     if _playback_cortado(geracao):
         return
 
-    _garantir_saida_local()
+    if _destino == "pc":
+        _garantir_saida_local()
     resto = b""
     with connect(
         _tts_ws_url(),
@@ -207,10 +232,11 @@ def falar(texto: str) -> None:
                 break
             elif tipo == "error":
                 raise RuntimeError(evento.get("message") or "erro no TTS")
-    while not _buffer_vazio():
-        if _playback_cortado(geracao):
-            return
-        time.sleep(0.01)
+    if _destino == "pc":
+        while not _buffer_vazio():
+            if _playback_cortado(geracao):
+                return
+            time.sleep(0.01)
 
 
 def enfileirar_fala(texto: str) -> None:
@@ -240,6 +266,8 @@ def interromper_fala() -> None:
         _geracao += 1
     with _play_lock:
         _play_buf = np.zeros(0, dtype=np.float32)
+    with _remoto_lock:
+        _remoto_pcm.clear()
     while True:
         try:
             item = tts_queue.get_nowait()

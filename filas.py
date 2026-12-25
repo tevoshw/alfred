@@ -5,11 +5,12 @@ import threading
 
 import numpy as np
 
-# Textos já transcritos, prontos para o fluxo.
-text_queue: queue.Queue[str | None] = queue.Queue()
+# Textos já transcritos, prontos para o fluxo. Cada item é (texto, origem).
+# origem é "pc" ou o id do celular que mandou o pedido.
+text_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
 
-# Prompts já montados, prontos para a LLM.
-prompt_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
+# Prompts já montados, prontos para a LLM. Cada item é (prompt, texto, origem).
+prompt_queue: queue.Queue[tuple[str, str, str] | None] = queue.Queue()
 
 # Frases fechadas pelo VAD e ainda não terminadas pelo Whisper.
 utterance_queue: queue.Queue = queue.Queue()
@@ -122,9 +123,9 @@ def frase_transcrita() -> None:
         _entrada_cv.notify_all()
 
 
-def publicar_texto(texto: str | None) -> None:
+def publicar_texto(item: tuple[str, str] | None) -> None:
     """Coloca o texto na fila e avisa quem espera a entrada."""
-    text_queue.put(texto)
+    text_queue.put(item)
     avisar_entrada()
 
 

@@ -26,3 +26,7 @@ __pycache__/
 prompts.py
 test.py
 alfred.db
+
+# App do celular
+mobile/node_modules/
+mobile/.expo/

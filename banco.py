@@ -35,6 +35,24 @@ def iniciar_banco() -> None:
         _conn.commit()
 
 
+def listar_conversa(limite: int = 40) -> list[dict[str, str]]:
+    """Devolve as últimas perguntas e respostas, da mais antiga para a mais nova."""
+    iniciar_banco()
+    with _lock:
+        assert _conn is not None
+        linhas = _conn.execute(
+            """
+            SELECT falante, texto FROM eventos
+            WHERE tipo IN ('pergunta', 'resposta')
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limite,),
+        ).fetchall()
+    itens = [{"falante": falante, "texto": texto} for falante, texto in reversed(linhas)]
+    return itens
+
+
 def registrar(
     falante: str,
     tipo: str,

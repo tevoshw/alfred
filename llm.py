@@ -17,6 +17,7 @@ from langchain.agents import create_agent
 
 # Func de outros arquivos
 from banco import registrar
+from ponte import notificar_resposta
 from filas import (
     concluir_resumo_idle,
     entrada_pendente,
@@ -40,10 +41,12 @@ from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resu
 from prompts import SYSTEM_PROMPT
 from tools import abertura, computador, dormir, horario, luz
 from tts import (
+    definir_destino,
     enfileirar_fala,
     esperar_fala_parar,
     interromper_fala,
     marcar_resposta,
+    pcm_remoto,
     tts_em_curso,
 )
 
@@ -248,9 +251,9 @@ def _falar_resposta(texto: str) -> None:
     enfileirar_fala(texto)
 
 
-def _drenar_textos() -> list[str] | None:
+def _drenar_textos() -> list[tuple[str, str]] | None:
     """Tira da fila as falas que chegaram durante o processamento."""
-    extras: list[str] = []
+    extras: list[tuple[str, str]] = []
     while True:
         try:
             item = text_queue.get_nowait()
@@ -259,9 +262,18 @@ def _drenar_textos() -> list[str] | None:
         if item is None:
             text_queue.put(None)
             return None
-        texto = item.strip()
+        texto, origem = item
+        texto = texto.strip()
         if texto:
-            extras.append(texto)
+            extras.append((texto, origem))
+
+
+def _origem_da_leva(origens: list[str]) -> str:
+    """Se alguma fala da leva veio do celular, a resposta volta para esse celular."""
+    for origem in reversed(origens):
+        if origem != "pc":
+            return origem
+    return origens[-1] if origens else "pc"
 
 
 def _prompt_da_leva(textos: list[str]) -> str:
@@ -314,6 +326,7 @@ def _juntar_falas(
     leva: list[str],
     reply: str | None,
     ids_antes: set[str],
+    origens: list[str],
 ) -> tuple[str | None, set[str], bool]:
     """Espera a entrada quieta. Se chegou fala nova, descarta e responde a leva."""
     while True:
@@ -325,11 +338,12 @@ def _juntar_falas(
             if entrada_pendente():
                 continue
             return reply, ids_antes, False
-        for extra in extras:
+        for extra, origem_extra in extras:
             registrar("user", "pergunta", _flow_state_now().value, extra)
+            origens.append(origem_extra)
         if reply:
             _descartar_chamada(ids_antes)
-        leva.extend(extras)
+        leva.extend(extra for extra, _origem in extras)
         ids_antes = _ids_mensagens()
         reply = chamar_llm(_prompt_da_leva(leva))
 
@@ -360,24 +374,29 @@ def llm_loop() -> None:
         item = prompt_queue.get()
         if item is None:
             return
-        prompt, texto = item
+        prompt, texto, origem = item
         leva = [texto]
+        origens = [origem]
         reply = None
         ids_antes: set[str] = set()
         encerrar = False
+        definir_destino(origem)
         try:
             ids_antes = _ids_mensagens()
             reply = chamar_llm(prompt)
-            reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes)
+            reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes, origens)
             while reply and not encerrar:
                 if entrada_pendente():
-                    reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes)
+                    reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes, origens)
                     continue
+                origem = _origem_da_leva(origens)
+                definir_destino(origem)
                 _falar_resposta(reply)
                 if not _esperar_tts_ou_corte():
                     registrar("alfred", "resposta", _flow_state_now().value, reply)
+                    notificar_resposta(reply, origem, pcm_remoto() if origem != "pc" else b"")
                     break
-                reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes)
+                reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes, origens)
         except Exception as exc:
             print(f"LLM: {exc}", file=sys.stderr, flush=True)
             reply = None
@@ -385,5 +404,6 @@ def llm_loop() -> None:
         if not reply:
             print("Não teve resposta", file=sys.stderr, flush=True)
         resposta_terminou()
+        definir_destino("pc")
         if encerrar:
             return

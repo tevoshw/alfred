@@ -76,11 +76,24 @@ class SpeechBuffer:
             return None
 
         audio = np.concatenate(self._chunks)
+        self._reset()
+        return audio
+
+    def encerrar(self) -> np.ndarray | None:
+        """Fecha a frase no fim do áudio do celular, mesmo sem 700 ms de silêncio."""
+        if not self._active or self._speech_ms < MIN_SPEECH_MS or not self._chunks:
+            self._reset()
+            return None
+        audio = np.concatenate(self._chunks)
+        self._reset()
+        return audio
+
+    def _reset(self) -> None:
         self._chunks = []
         self._active = False
         self._silence_ms = 0
         self._speech_ms = 0
-        return audio
+        self._preroll.clear()
 
 
 def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -> None:
@@ -105,4 +118,4 @@ def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -
         if utterance is not None:
             buffers.append(utterance)
             frase_enfileirada()
-            destino.put(utterance)
+            destino.put((utterance, "pc"))

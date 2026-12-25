@@ -1,0 +1,11 @@
+numpy
+sounddevice
+torch
+faster-whisper
+silero-vad
+pywebrtc-audio
+langchain
+langchain-openai
+langgraph
+websockets
+av
