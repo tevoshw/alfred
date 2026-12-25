@@ -120,12 +120,11 @@ def main() -> None:
 
     # Cria as filas
     block_queue: queue.Queue = queue.Queue()
-    utterance_queue: queue.Queue = queue.Queue()
     capture_queue: queue.Queue = queue.Queue()
 
     # Cria as threads
-    threading.Thread(target=vad_loop, args=(vad, block_queue, utterance_queue), daemon=True).start()
-    threading.Thread(target=whisper_loop, args=(model, utterance_queue), daemon=True).start()
+    threading.Thread(target=vad_loop, args=(vad, block_queue), daemon=True).start()
+    threading.Thread(target=whisper_loop, args=(model,), daemon=True).start()
     printer = threading.Thread(target=flow_loop, daemon=True)
     printer.start()
     threading.Thread(target=llm_loop, daemon=True).start()

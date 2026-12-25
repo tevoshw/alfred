@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 # Importa as classes necessárias do langchain
+from langchain_core.messages import RemoveMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents import create_agent
@@ -18,7 +19,11 @@ from langchain.agents import create_agent
 from banco import registrar
 from filas import (
     concluir_resumo_idle,
+    entrada_pendente,
     esperar_bloco_idle,
+    esperar_entrada,
+    fala_em_curso,
+    fala_vad_ativa,
     falhar_resumo_idle,
     prompt_queue,
     text_queue,
@@ -34,7 +39,13 @@ from fluxo import (
 from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resumir_falas
 from prompts import SYSTEM_PROMPT
 from tools import abertura, computador, dormir, horario, luz
-from tts import enfileirar_fala, esperar_tts, marcar_resposta
+from tts import (
+    enfileirar_fala,
+    esperar_fala_parar,
+    interromper_fala,
+    marcar_resposta,
+    tts_em_curso,
+)
 
 # Define o agente
 _agent = None
@@ -259,6 +270,81 @@ def _prompt_da_leva(textos: list[str]) -> str:
         "O usuário falou isto em partes. Trate como um único pedido:\n" + junto
     )
 
+
+def _config_thread() -> dict:
+    return {"configurable": {"thread_id": THREAD_ID}}
+
+
+def _ids_mensagens() -> set[str]:
+    """Ids que já estavam no histórico antes desta chamada."""
+    estado = _get_agent().get_state(_config_thread())
+    mensagens = (estado.values or {}).get("messages") or []
+    return {mid for mid in (getattr(m, "id", None) for m in mensagens) if mid}
+
+
+def _descartar_chamada(ids_antes: set[str]) -> None:
+    """Tira do histórico a resposta que não foi falada. O resumo do IDLE fica."""
+    consumir_pedido_idle()
+    estado = _get_agent().get_state(_config_thread())
+    mensagens = (estado.values or {}).get("messages") or []
+    remover = []
+    for mensagem in mensagens:
+        mid = getattr(mensagem, "id", None)
+        if not mid or mid in ids_antes:
+            continue
+        if getattr(mensagem, "additional_kwargs", {}).get("resumo_idle"):
+            continue
+        remover.append(RemoveMessage(id=mid))
+    if remover:
+        _get_agent().update_state(_config_thread(), {"messages": remover})
+    print("resposta descartada: ainda havia fala", flush=True)
+
+
+def _esperar_frases_fecharem() -> None:
+    """Segura enquanto o VAD monta uma frase ou o Whisper ainda transcreve."""
+    avisou = False
+    while fala_em_curso():
+        if not avisou:
+            print("fala em curso: a resposta espera a frase fechar", flush=True)
+            avisou = True
+        esperar_entrada(0.05)
+
+
+def _juntar_falas(
+    leva: list[str],
+    reply: str | None,
+    ids_antes: set[str],
+) -> tuple[str | None, set[str], bool]:
+    """Espera a entrada quieta. Se chegou fala nova, descarta e responde a leva."""
+    while True:
+        _esperar_frases_fecharem()
+        extras = _drenar_textos()
+        if extras is None:
+            return reply, ids_antes, True
+        if not extras:
+            if entrada_pendente():
+                continue
+            return reply, ids_antes, False
+        for extra in extras:
+            registrar("user", "pergunta", _flow_state_now().value, extra)
+        if reply:
+            _descartar_chamada(ids_antes)
+        leva.extend(extras)
+        ids_antes = _ids_mensagens()
+        reply = chamar_llm(_prompt_da_leva(leva))
+
+
+def _esperar_tts_ou_corte() -> bool:
+    """Espera o TTS. True se o VAD abriu uma frase e o áudio foi cortado."""
+    while tts_em_curso():
+        if fala_vad_ativa():
+            interromper_fala()
+            esperar_fala_parar()
+            return True
+        esperar_entrada(0.02)
+    return False
+
+
 # Se o modelo pediu para dormir, volta para IDLE. Senão, fica ativo.
 def resposta_terminou() -> None:
     if consumir_pedido_idle():
@@ -277,32 +363,27 @@ def llm_loop() -> None:
         prompt, texto = item
         leva = [texto]
         reply = None
+        ids_antes: set[str] = set()
         encerrar = False
         try:
+            ids_antes = _ids_mensagens()
             reply = chamar_llm(prompt)
-            while True:
-                extras = _drenar_textos()
-                if extras is None:
-                    encerrar = True
+            reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes)
+            while reply and not encerrar:
+                if entrada_pendente():
+                    reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes)
+                    continue
+                _falar_resposta(reply)
+                if not _esperar_tts_ou_corte():
+                    registrar("alfred", "resposta", _flow_state_now().value, reply)
                     break
-                if not extras:
-                    break
-                for extra in extras:
-                    registrar("user", "pergunta", _flow_state_now().value, extra)
-                leva.extend(extras)
-                reply = chamar_llm(_prompt_da_leva(leva))
+                reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes)
         except Exception as exc:
             print(f"LLM: {exc}", file=sys.stderr, flush=True)
             reply = None
 
-        if reply:
-            registrar("alfred", "resposta", _flow_state_now().value, reply)
-            _falar_resposta(reply)
-            esperar_tts()
-            resposta_terminou()
-        else:
+        if not reply:
             print("Não teve resposta", file=sys.stderr, flush=True)
-            esperar_tts()
-            resposta_terminou()
+        resposta_terminou()
         if encerrar:
             return

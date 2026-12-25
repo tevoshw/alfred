@@ -7,7 +7,7 @@ import numpy as np
 from faster_whisper import WhisperModel
 
 from banco import registrar
-from filas import text_queue, transcricoes
+from filas import frase_transcrita, publicar_texto, transcricoes, utterance_queue
 from fluxo import _flow_state_now
 from tts import parece_eco
 from vad import SAMPLE_RATE
@@ -31,27 +31,31 @@ def whisper_device() -> str:
     return "cpu"
 
 
-def whisper_loop(model: WhisperModel, utterance_queue: queue.Queue) -> None:
+def whisper_loop(model: WhisperModel, frases: queue.Queue | None = None) -> None:
+    destino = utterance_queue if frases is None else frases
     while True:
-        audio = utterance_queue.get()
+        audio = destino.get()
         if audio is None:
-            text_queue.put(None)
+            publicar_texto(None)
             return
-        segments, _info = model.transcribe(
-            audio,
-            language="pt",
-            beam_size=5,
-            vad_filter=False,
-            condition_on_previous_text=False,
-        )
-        text = " ".join(segment.text.strip() for segment in segments).strip()
-        if parece_eco(text):
-            continue
-        transcricoes.append(text)
-        print(
-            f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}",
-            flush=True,
-        )
-        if text:
-            registrar("user", "fala", _flow_state_now().value, text)
-            text_queue.put(text)
+        try:
+            segments, _info = model.transcribe(
+                audio,
+                language="pt",
+                beam_size=5,
+                vad_filter=False,
+                condition_on_previous_text=False,
+            )
+            text = " ".join(segment.text.strip() for segment in segments).strip()
+            if parece_eco(text):
+                continue
+            transcricoes.append(text)
+            print(
+                f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}",
+                flush=True,
+            )
+            if text:
+                registrar("user", "fala", _flow_state_now().value, text)
+                publicar_texto(text)
+        finally:
+            frase_transcrita()

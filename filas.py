@@ -11,6 +11,15 @@ text_queue: queue.Queue[str | None] = queue.Queue()
 # Prompts já montados, prontos para a LLM.
 prompt_queue: queue.Queue[tuple[str, str] | None] = queue.Queue()
 
+# Frases fechadas pelo VAD e ainda não terminadas pelo Whisper.
+utterance_queue: queue.Queue = queue.Queue()
+
+# Fala ainda no caminho até o texto: buffer do VAD, frase na fila ou texto.
+_entrada_lock = threading.Lock()
+_entrada_cv = threading.Condition(_entrada_lock)
+_fala_vad = False
+_frases_pendentes = 0
+
 # Frases fechadas pelo SpeechBuffer, na ordem em que foram faladas.
 buffers: list[np.ndarray] = []
 transcricoes: list[str] = []
@@ -75,3 +84,62 @@ def terminar_ativacao_idle(limpar: bool) -> None:
             falas_idle.clear()
         _ativando = False
         _falas_cv.notify_all()
+
+
+def avisar_entrada() -> None:
+    """Acorda quem espera a fala fechar ou um texto chegar."""
+    with _entrada_cv:
+        _entrada_cv.notify_all()
+
+
+def marcar_fala_vad(ativa: bool) -> None:
+    """Publica se o buffer do VAD está no meio de uma frase."""
+    global _fala_vad
+    with _entrada_cv:
+        _fala_vad = ativa
+        _entrada_cv.notify_all()
+
+
+def fala_vad_ativa() -> bool:
+    with _entrada_cv:
+        return _fala_vad
+
+
+def frase_enfileirada() -> None:
+    """Conta uma frase que o VAD fechou e o Whisper ainda não terminou."""
+    global _frases_pendentes
+    with _entrada_cv:
+        _frases_pendentes += 1
+        _entrada_cv.notify_all()
+
+
+def frase_transcrita() -> None:
+    """Baixa a frase depois da transcrição, do eco ou do texto vazio."""
+    global _frases_pendentes
+    with _entrada_cv:
+        if _frases_pendentes > 0:
+            _frases_pendentes -= 1
+        _entrada_cv.notify_all()
+
+
+def publicar_texto(texto: str | None) -> None:
+    """Coloca o texto na fila e avisa quem espera a entrada."""
+    text_queue.put(texto)
+    avisar_entrada()
+
+
+def fala_em_curso() -> bool:
+    """True se o VAD ainda monta uma frase ou o Whisper ainda não terminou."""
+    with _entrada_cv:
+        return _fala_vad or _frases_pendentes > 0
+
+
+def entrada_pendente() -> bool:
+    """True se ainda há fala aberta, frase no Whisper ou texto na fila."""
+    return fala_em_curso() or not text_queue.empty()
+
+
+def esperar_entrada(timeout: float | None = None) -> None:
+    """Espera um aviso do VAD, do Whisper ou da fila de textos."""
+    with _entrada_cv:
+        _entrada_cv.wait(timeout=timeout)
