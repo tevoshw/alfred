@@ -1,12 +1,17 @@
 """Blocos de 32 ms classificados pelo Silero e montados em uma frase."""
 
 import queue
+import sys
 from collections import deque
 
 import numpy as np
-import torch
 
-from filas import buffers
+from filas import (
+    buffers,
+    frase_enfileirada,
+    marcar_fala_vad,
+    utterance_queue,
+)
 
 SAMPLE_RATE = 16_000
 BLOCK_MS = 32
@@ -36,12 +41,17 @@ class SpeechBuffer:
         self._silence_ms = 0
         self._speech_ms = 0
 
+    @property
+    def em_fala(self) -> bool:
+        """True do primeiro bloco de fala até a frase fechar ou ser descartada."""
+        return self._active
+
     def push(self, block: np.ndarray, is_speech: bool) -> np.ndarray | None:
         if not self._active:
             if not is_speech:
                 self._preroll.append(block)
                 return None
-            self._chunks = [block]
+            self._chunks = [*self._preroll, block]
             self._preroll.clear()
             self._active = True
             self._silence_ms = 0
@@ -73,16 +83,26 @@ class SpeechBuffer:
         return audio
 
 
-def vad_loop(vad, block_queue: queue.Queue, utterance_queue: queue.Queue) -> None:
+def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -> None:
     """Classifica cada bloco e, quando a frase fecha, manda o áudio ao Whisper."""
+    import torch
+
+    destino = utterance_queue if frases is None else frases
     buffer = SpeechBuffer()
     while True:
         block = block_queue.get()
         if block is None:
-            utterance_queue.put(None)
+            marcar_fala_vad(False)
+            destino.put(None)
             return
-        prob = float(vad(torch.from_numpy(block), SAMPLE_RATE))
-        utterance = buffer.push(block, prob >= VAD_THRESHOLD)
+        try:
+            prob = float(vad(torch.from_numpy(block), SAMPLE_RATE))
+            utterance = buffer.push(block, prob >= VAD_THRESHOLD)
+        except Exception as exc:
+            print(f"VAD: {exc}", file=sys.stderr, flush=True)
+            continue
+        marcar_fala_vad(buffer.em_fala)
         if utterance is not None:
             buffers.append(utterance)
-            utterance_queue.put(utterance)
+            frase_enfileirada()
+            destino.put(utterance)
