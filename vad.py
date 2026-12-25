@@ -1,6 +1,7 @@
 """Blocos de 32 ms classificados pelo Silero e montados em uma frase."""
 
 import queue
+import sys
 from collections import deque
 
 import numpy as np
@@ -50,7 +51,7 @@ class SpeechBuffer:
             if not is_speech:
                 self._preroll.append(block)
                 return None
-            self._chunks = [block]
+            self._chunks = [*self._preroll, block]
             self._preroll.clear()
             self._active = True
             self._silence_ms = 0
@@ -94,8 +95,12 @@ def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -
             marcar_fala_vad(False)
             destino.put(None)
             return
-        prob = float(vad(torch.from_numpy(block), SAMPLE_RATE))
-        utterance = buffer.push(block, prob >= VAD_THRESHOLD)
+        try:
+            prob = float(vad(torch.from_numpy(block), SAMPLE_RATE))
+            utterance = buffer.push(block, prob >= VAD_THRESHOLD)
+        except Exception as exc:
+            print(f"VAD: {exc}", file=sys.stderr, flush=True)
+            continue
         marcar_fala_vad(buffer.em_fala)
         if utterance is not None:
             buffers.append(utterance)

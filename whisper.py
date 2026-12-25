@@ -39,23 +39,26 @@ def whisper_loop(model: WhisperModel, frases: queue.Queue | None = None) -> None
             publicar_texto(None)
             return
         try:
-            segments, _info = model.transcribe(
-                audio,
-                language="pt",
-                beam_size=5,
-                vad_filter=False,
-                condition_on_previous_text=False,
-            )
-            text = " ".join(segment.text.strip() for segment in segments).strip()
-            if parece_eco(text):
-                continue
-            transcricoes.append(text)
-            print(
-                f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}",
-                flush=True,
-            )
-            if text:
-                registrar("user", "fala", _flow_state_now().value, text)
-                publicar_texto(text)
+            try:
+                segments, _info = model.transcribe(
+                    audio,
+                    language="pt",
+                    beam_size=5,
+                    vad_filter=False,
+                    condition_on_previous_text=False,
+                )
+                text = " ".join(segment.text.strip() for segment in segments).strip()
+                if parece_eco(text):
+                    continue
+                transcricoes.append(text)
+                print(
+                    f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}",
+                    flush=True,
+                )
+                if text:
+                    registrar("user", "fala", _flow_state_now().value, text)
+                    publicar_texto(text)
+            except Exception as exc:
+                print(f"Whisper: {exc}", file=sys.stderr, flush=True)
         finally:
             frase_transcrita()
