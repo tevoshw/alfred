@@ -32,7 +32,9 @@ from silero_vad import load_silero_vad
 from pywebrtc_audio import AudioProcessor
 
 from banco import iniciar_banco
+from filas import utterance_queue
 from fluxo import _load_env, flow_loop, idle_watch
+from servidor import iniciar_servidor
 from llm import llm_loop, resumo_idle_loop
 from tts import ler_referencia, marcar_saida_externa, tts_loop
 from vad import BLOCK_SAMPLES, SAMPLE_RATE, vad_loop
@@ -154,6 +156,7 @@ def main() -> None:
         daemon=True,
     ).start()
     threading.Thread(target=tts_loop, daemon=True).start()
+    iniciar_servidor(utterance_queue, vad)
     print("Ouvindo. Fale; o texto entra na fila depois de 700 ms de silêncio. Ctrl+C para sair.", flush=True)
     try:
         printer.join()

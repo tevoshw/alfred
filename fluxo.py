@@ -8,6 +8,7 @@ from pathlib import Path
 
 from banco import registrar
 from filas import guardar_fala_idle, prompt_queue, text_queue
+from ponte import notificar_estado, notificar_ignorado
 
 
 class FlowState(Enum):
@@ -44,6 +45,7 @@ def _set_flow_state(state: FlowState) -> None:
         _active_at = time.monotonic() if state is FlowState.ATIVO else None
         _state_cv.notify_all()
         print(f"estado: {previous.value} -> {state.value}", flush=True)
+    notificar_estado(state.value)
 
 
 def pedir_idle() -> None:
@@ -80,6 +82,7 @@ def idle_watch() -> None:
             _active_at = None
             _state_cv.notify_all()
             print("estado: ativo -> idle", flush=True)
+        notificar_estado(FlowState.IDLE.value)
 
 
 def montar_prompt(
@@ -118,16 +121,18 @@ def _wait_until_listening() -> None:
 def flow_loop() -> None:
     while True:
         _wait_until_listening()
-        text = text_queue.get()
-        if text is None:
+        item = text_queue.get()
+        if item is None:
             prompt_queue.put(None)
             return
 
+        text, origem = item
         nxt = decidir_fluxo(_flow_state_now(), text)
         if nxt is None:
             guardar_fala_idle(text)
+            notificar_ignorado(text, origem)
             continue
 
         _set_flow_state(nxt)
         registrar("user", "pergunta", nxt.value, text)
-        prompt_queue.put((montar_prompt(text), text))
+        prompt_queue.put((montar_prompt(text), text, origem))

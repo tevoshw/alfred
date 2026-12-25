@@ -9,6 +9,7 @@ from faster_whisper import WhisperModel
 from banco import registrar
 from filas import frase_transcrita, publicar_texto, transcricoes, utterance_queue
 from fluxo import _flow_state_now
+from ponte import notificar_transcricao
 from tts import parece_eco
 from vad import SAMPLE_RATE
 
@@ -34,10 +35,11 @@ def whisper_device() -> str:
 def whisper_loop(model: WhisperModel, frases: queue.Queue | None = None) -> None:
     destino = utterance_queue if frases is None else frases
     while True:
-        audio = destino.get()
-        if audio is None:
+        item = destino.get()
+        if item is None:
             publicar_texto(None)
             return
+        audio, origem = item
         try:
             try:
                 segments, _info = model.transcribe(
@@ -57,7 +59,8 @@ def whisper_loop(model: WhisperModel, frases: queue.Queue | None = None) -> None
                 )
                 if text:
                     registrar("user", "fala", _flow_state_now().value, text)
-                    publicar_texto(text)
+                    notificar_transcricao(text, origem)
+                    publicar_texto((text, origem))
             except Exception as exc:
                 print(f"Whisper: {exc}", file=sys.stderr, flush=True)
         finally:
