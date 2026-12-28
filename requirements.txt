@@ -9,3 +9,6 @@ langchain-openai
 langgraph
 websockets
 av
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2

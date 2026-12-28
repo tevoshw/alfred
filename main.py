@@ -33,6 +33,7 @@ from pywebrtc_audio import AudioProcessor
 
 from banco import iniciar_banco
 from filas import utterance_queue
+from google_agenda import preparar_agenda
 from fluxo import _load_env, flow_loop, idle_watch
 from servidor import iniciar_servidor
 from llm import llm_loop, resumo_idle_loop
@@ -110,6 +111,7 @@ def _aec_loop(
 def main() -> None:
     _load_env(Path(__file__).with_name(".env"))
     iniciar_banco()
+    preparar_agenda()
 
     # Define o device
     device = whisper_device()

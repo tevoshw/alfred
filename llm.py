@@ -41,7 +41,19 @@ from fluxo import (
 )
 from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resumir_falas
 from prompts import SYSTEM_PROMPT
-from tools import abertura, computador, dormir, horario, luz
+from google_agenda import marcar_resumo_hoje, texto_resumo_hoje
+from tools import (
+    abertura,
+    add_event,
+    add_weekly,
+    computador,
+    delete_event,
+    dormir,
+    horario,
+    list_day,
+    luz,
+    update_event,
+)
 from tts import (
     definir_destino,
     enfileirar_fala,
@@ -129,7 +141,18 @@ def _get_agent():
         # Cria o agente
         _agent = create_agent(
             llm,
-            tools=[horario, luz, abertura, computador, dormir],
+            tools=[
+                horario,
+                luz,
+                abertura,
+                computador,
+                dormir,
+                add_weekly,
+                add_event,
+                list_day,
+                update_event,
+                delete_event,
+            ],
             middleware=[criar_resumo_idle(llm), janela_de_contexto],
             checkpointer=checkpointer,
             system_prompt=SYSTEM_PROMPT,
@@ -413,6 +436,16 @@ def llm_loop() -> None:
                     )
                     continue
                 definir_destino(origem_turno)
+                resumo = texto_resumo_hoje()
+                if resumo:
+                    print(f"ALFRED: {resumo}", flush=True)
+                    _falar_resposta(resumo)
+                    if _esperar_tts_ou_corte(origem_turno):
+                        reply, ids_antes, encerrar = _juntar_falas(
+                            leva, reply, ids_antes, origens, origem_turno
+                        )
+                        continue
+                    marcar_resumo_hoje()
                 _falar_resposta(reply)
                 if not _esperar_tts_ou_corte(origem_turno):
                     registrar("alfred", "resposta", _flow_state_now().value, reply)
