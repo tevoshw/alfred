@@ -16,7 +16,13 @@ from websockets.exceptions import ConnectionClosed
 
 from audio_remoto import decodificar, frases_do_audio, pcm_para_wav
 from banco import listar_conversa
-from filas import buffers, frase_enfileirada, publicar_texto
+from filas import (
+    abrir_turno_celular,
+    buffers,
+    fechar_turno_celular,
+    frase_enfileirada,
+    publicar_texto,
+)
 from fluxo import _flow_state_now, _load_env
 from ponte import ouvir_estado, ouvir_ignorado, ouvir_resposta, ouvir_transcricao
 
@@ -117,6 +123,7 @@ async def _atender(websocket) -> None:
         if cliente is not None:
             with _clientes_lock:
                 _clientes.pop(cliente.id, None)
+            fechar_turno_celular(cliente.id)
             await cliente.fila.put(None)
         if remetente is not None:
             await remetente
@@ -140,6 +147,7 @@ async def _tratar(cliente: Cliente, mensagem: dict) -> None:
         if not texto:
             await cliente.fila.put({"type": "error", "message": "Mensagem vazia."})
             return
+        abrir_turno_celular(cliente.id)
         publicar_texto((texto, cliente.id))
         return
     if tipo == "audio":
@@ -149,20 +157,23 @@ async def _tratar(cliente: Cliente, mensagem: dict) -> None:
 
 
 async def _tratar_audio(cliente: Cliente, mensagem: dict) -> None:
+    abrir_turno_celular(cliente.id)
     try:
         dados = base64.b64decode(str(mensagem.get("data", "")), validate=False)
         audio = await asyncio.to_thread(decodificar, dados)
         frases = await asyncio.to_thread(frases_do_audio, _probabilidade_fala, audio)
     except Exception as exc:
+        fechar_turno_celular(cliente.id)
         await cliente.fila.put({"type": "error", "message": str(exc)})
         return
     if not frases:
+        fechar_turno_celular(cliente.id)
         await cliente.fila.put({"type": "error", "message": "Não ouvi fala."})
         return
     assert _utterance_queue is not None
     for frase in frases:
         buffers.append(frase)
-        frase_enfileirada()
+        frase_enfileirada(cliente.id)
         _utterance_queue.put((frase, cliente.id))
 
 
@@ -187,6 +198,7 @@ def _quando_transcricao(texto: str, origem: str) -> None:
 def _quando_ignorado(texto: str, origem: str) -> None:
     if origem == "pc":
         return
+    fechar_turno_celular(origem)
     _mandar(
         origem,
         {
@@ -200,6 +212,8 @@ def _quando_ignorado(texto: str, origem: str) -> None:
 def _quando_resposta(texto: str, origem: str, pcm: bytes) -> None:
     aviso = {"type": "reply", "text": texto, "origem": origem}
     _espalhar(aviso)
+    if origem != "pc":
+        fechar_turno_celular(origem)
     if origem == "pc" or not pcm:
         return
     wav = pcm_para_wav(pcm)

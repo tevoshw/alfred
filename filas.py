@@ -20,6 +20,11 @@ _entrada_lock = threading.Lock()
 _entrada_cv = threading.Condition(_entrada_lock)
 _fala_vad = False
 _frases_pendentes = 0
+_frases_por_origem: dict[str, int] = {}
+
+# Pedido do celular em aberto. Enquanto isso, o microfone do PC não vira pergunta.
+_turno_lock = threading.Lock()
+_turno_celular: str | None = None
 
 # Frases fechadas pelo SpeechBuffer, na ordem em que foram faladas.
 buffers: list[np.ndarray] = []
@@ -106,21 +111,47 @@ def fala_vad_ativa() -> bool:
         return _fala_vad
 
 
-def frase_enfileirada() -> None:
+def frase_enfileirada(origem: str = "pc") -> None:
     """Conta uma frase que o VAD fechou e o Whisper ainda não terminou."""
     global _frases_pendentes
     with _entrada_cv:
         _frases_pendentes += 1
+        _frases_por_origem[origem] = _frases_por_origem.get(origem, 0) + 1
         _entrada_cv.notify_all()
 
 
-def frase_transcrita() -> None:
+def frase_transcrita(origem: str = "pc") -> None:
     """Baixa a frase depois da transcrição, do eco ou do texto vazio."""
     global _frases_pendentes
     with _entrada_cv:
         if _frases_pendentes > 0:
             _frases_pendentes -= 1
+        atual = _frases_por_origem.get(origem, 0)
+        if atual > 0:
+            _frases_por_origem[origem] = atual - 1
         _entrada_cv.notify_all()
+
+
+def abrir_turno_celular(origem: str) -> None:
+    """Marca que o celular mandou um pedido e a resposta ainda não saiu."""
+    global _turno_celular
+    if not origem or origem == "pc":
+        return
+    with _turno_lock:
+        _turno_celular = origem
+
+
+def fechar_turno_celular(origem: str | None = None) -> None:
+    """Libera o microfone do PC depois da resposta, da recusa ou da queda."""
+    global _turno_celular
+    with _turno_lock:
+        if origem is None or _turno_celular == origem:
+            _turno_celular = None
+
+
+def turno_celular_aberto() -> bool:
+    with _turno_lock:
+        return _turno_celular is not None
 
 
 def publicar_texto(item: tuple[str, str] | None) -> None:
@@ -129,15 +160,27 @@ def publicar_texto(item: tuple[str, str] | None) -> None:
     avisar_entrada()
 
 
-def fala_em_curso() -> bool:
-    """True se o VAD ainda monta uma frase ou o Whisper ainda não terminou."""
+def fala_em_curso(origem: str | None = None) -> bool:
+    """True se ainda há fala a caminho do texto. Sem origem, olha o PC e o celular."""
     with _entrada_cv:
-        return _fala_vad or _frases_pendentes > 0
+        if origem is None:
+            return _fala_vad or _frases_pendentes > 0
+        if origem == "pc":
+            return _fala_vad or _frases_por_origem.get("pc", 0) > 0
+        return _frases_por_origem.get(origem, 0) > 0
 
 
-def entrada_pendente() -> bool:
-    """True se ainda há fala aberta, frase no Whisper ou texto na fila."""
-    return fala_em_curso() or not text_queue.empty()
+def texto_na_fila(origem: str) -> bool:
+    """True se a fila ainda guarda um texto dessa origem."""
+    with text_queue.mutex:
+        return any(item is not None and item[1] == origem for item in text_queue.queue)
+
+
+def entrada_pendente(origem: str | None = None) -> bool:
+    """True se ainda há fala ou texto. Com origem, só conta esse servidor."""
+    if origem is None:
+        return fala_em_curso() or not text_queue.empty()
+    return fala_em_curso(origem) or texto_na_fila(origem)
 
 
 def esperar_entrada(timeout: float | None = None) -> None:

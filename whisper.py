@@ -7,7 +7,13 @@ import numpy as np
 from faster_whisper import WhisperModel
 
 from banco import registrar
-from filas import frase_transcrita, publicar_texto, transcricoes, utterance_queue
+from filas import (
+    frase_transcrita,
+    publicar_texto,
+    transcricoes,
+    turno_celular_aberto,
+    utterance_queue,
+)
 from fluxo import _flow_state_now
 from ponte import notificar_transcricao
 from tts import parece_eco
@@ -52,6 +58,8 @@ def whisper_loop(model: WhisperModel, frases: queue.Queue | None = None) -> None
                 text = " ".join(segment.text.strip() for segment in segments).strip()
                 if parece_eco(text):
                     continue
+                if origem == "pc" and turno_celular_aberto():
+                    continue
                 transcricoes.append(text)
                 print(
                     f"{len(transcricoes)}: {len(audio) / SAMPLE_RATE:.2f}s | {text}",
@@ -64,4 +72,4 @@ def whisper_loop(model: WhisperModel, frases: queue.Queue | None = None) -> None
             except Exception as exc:
                 print(f"Whisper: {exc}", file=sys.stderr, flush=True)
         finally:
-            frase_transcrita()
+            frase_transcrita(origem)

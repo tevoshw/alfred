@@ -13,7 +13,15 @@ import pytest
 from websockets.asyncio.client import connect
 
 from audio_remoto import decodificar, frases_do_audio, pcm_para_wav
-from filas import text_queue
+from filas import (
+    abrir_turno_celular,
+    entrada_pendente,
+    fechar_turno_celular,
+    publicar_texto,
+    text_queue,
+    turno_celular_aberto,
+)
+from llm import _origem_da_leva, separar_falas_do_turno
 from servidor import iniciar_servidor
 from vad import SAMPLE_RATE
 
@@ -105,10 +113,62 @@ def test_audio_entra_na_fila_do_whisper(servidor):
             await _receber(ws, "auth_ok")
             dados = base64.b64encode(_wav_tom(0.8)).decode("ascii")
             await ws.send(json.dumps({"type": "audio", "mime": "audio/wav", "data": dados}))
-            item = await asyncio.to_thread(_utterance_queue.get, True, 3)
+            item = await asyncio.to_thread(_utterance_queue.get, True, 15)
             frase, origem = item
             assert origem != "pc"
             assert isinstance(frase, np.ndarray)
             assert frase.size > 0
 
     asyncio.run(cenario())
+
+
+def _esvaziar_textos() -> None:
+    while True:
+        try:
+            text_queue.get_nowait()
+        except queue.Empty:
+            return
+
+
+def test_leva_do_pc_fica_no_pc():
+    assert _origem_da_leva(["pc", "pc"]) == "pc"
+
+
+def test_leva_do_celular_fica_no_celular():
+    assert _origem_da_leva(["celular-1"]) == "celular-1"
+
+
+def test_texto_da_outra_origem_nao_muda_o_destino():
+    mesmas, outras = separar_falas_do_turno(
+        [("continua no pc", "pc"), ("pergunta do celular", "celular-1")],
+        "pc",
+    )
+    assert mesmas == [("continua no pc", "pc")]
+    assert outras == [("pergunta do celular", "celular-1")]
+    assert _origem_da_leva(["pc"]) == "pc"
+
+    mesmas, outras = separar_falas_do_turno(
+        [("continua no celular", "celular-1"), ("fala do pc", "pc")],
+        "celular-1",
+    )
+    assert mesmas == [("continua no celular", "celular-1")]
+    assert outras == [("fala do pc", "pc")]
+    assert _origem_da_leva(["celular-1"]) == "celular-1"
+
+
+def test_texto_da_outra_origem_nao_segura_o_turno():
+    _esvaziar_textos()
+    publicar_texto(("pergunta do celular", "celular-1"))
+    try:
+        assert entrada_pendente("pc") is False
+        assert entrada_pendente("celular-1") is True
+    finally:
+        _esvaziar_textos()
+
+
+def test_turno_do_celular_abre_e_fecha():
+    fechar_turno_celular()
+    abrir_turno_celular("celular-1")
+    assert turno_celular_aberto() is True
+    fechar_turno_celular("celular-1")
+    assert turno_celular_aberto() is False

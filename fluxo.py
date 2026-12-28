@@ -7,7 +7,7 @@ from enum import Enum
 from pathlib import Path
 
 from banco import registrar
-from filas import guardar_fala_idle, prompt_queue, text_queue
+from filas import fechar_turno_celular, guardar_fala_idle, prompt_queue, text_queue
 from ponte import notificar_estado, notificar_ignorado
 
 
@@ -130,6 +130,8 @@ def flow_loop() -> None:
         nxt = decidir_fluxo(_flow_state_now(), text)
         if nxt is None:
             guardar_fala_idle(text)
+            if origem != "pc":
+                fechar_turno_celular(origem)
             notificar_ignorado(text, origem)
             continue
 

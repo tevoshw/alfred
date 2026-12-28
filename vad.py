@@ -117,5 +117,5 @@ def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -
         marcar_fala_vad(buffer.em_fala)
         if utterance is not None:
             buffers.append(utterance)
-            frase_enfileirada()
+            frase_enfileirada("pc")
             destino.put((utterance, "pc"))

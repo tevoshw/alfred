@@ -26,7 +26,9 @@ from filas import (
     fala_em_curso,
     fala_vad_ativa,
     falhar_resumo_idle,
+    fechar_turno_celular,
     prompt_queue,
+    publicar_texto,
     text_queue,
 )
 from fluxo import (
@@ -268,12 +270,24 @@ def _drenar_textos() -> list[tuple[str, str]] | None:
             extras.append((texto, origem))
 
 
+def separar_falas_do_turno(
+    extras: list[tuple[str, str]],
+    origem_turno: str,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Separa a continuação do mesmo servidor das falas que esperam outro turno."""
+    mesmas: list[tuple[str, str]] = []
+    outras: list[tuple[str, str]] = []
+    for texto, origem in extras:
+        if origem == origem_turno:
+            mesmas.append((texto, origem))
+        else:
+            outras.append((texto, origem))
+    return mesmas, outras
+
+
 def _origem_da_leva(origens: list[str]) -> str:
-    """Se alguma fala da leva veio do celular, a resposta volta para esse celular."""
-    for origem in reversed(origens):
-        if origem != "pc":
-            return origem
-    return origens[-1] if origens else "pc"
+    """A resposta sai no servidor que abriu o turno."""
+    return origens[0] if origens else "pc"
 
 
 def _prompt_da_leva(textos: list[str]) -> str:
@@ -312,10 +326,10 @@ def _descartar_chamada(ids_antes: set[str]) -> None:
     print("resposta descartada: ainda havia fala", flush=True)
 
 
-def _esperar_frases_fecharem() -> None:
-    """Segura enquanto o VAD monta uma frase ou o Whisper ainda transcreve."""
+def _esperar_frases_fecharem(origem_turno: str) -> None:
+    """Segura enquanto o mesmo servidor ainda está fechando uma frase."""
     avisou = False
-    while fala_em_curso():
+    while fala_em_curso(origem_turno):
         if not avisou:
             print("fala em curso: a resposta espera a frase fechar", flush=True)
             avisou = True
@@ -327,31 +341,35 @@ def _juntar_falas(
     reply: str | None,
     ids_antes: set[str],
     origens: list[str],
+    origem_turno: str,
 ) -> tuple[str | None, set[str], bool]:
-    """Espera a entrada quieta. Se chegou fala nova, descarta e responde a leva."""
+    """Espera a entrada quieta. Se chegou fala nova do mesmo servidor, responde a leva."""
     while True:
-        _esperar_frases_fecharem()
+        _esperar_frases_fecharem(origem_turno)
         extras = _drenar_textos()
         if extras is None:
             return reply, ids_antes, True
-        if not extras:
-            if entrada_pendente():
+        mesmas, outras = separar_falas_do_turno(extras, origem_turno)
+        for texto, origem in outras:
+            publicar_texto((texto, origem))
+        if not mesmas:
+            if entrada_pendente(origem_turno):
                 continue
             return reply, ids_antes, False
-        for extra, origem_extra in extras:
+        for extra, origem_extra in mesmas:
             registrar("user", "pergunta", _flow_state_now().value, extra)
             origens.append(origem_extra)
         if reply:
             _descartar_chamada(ids_antes)
-        leva.extend(extra for extra, _origem in extras)
+        leva.extend(extra for extra, _origem in mesmas)
         ids_antes = _ids_mensagens()
         reply = chamar_llm(_prompt_da_leva(leva))
 
 
-def _esperar_tts_ou_corte() -> bool:
-    """Espera o TTS. True se o VAD abriu uma frase e o áudio foi cortado."""
+def _esperar_tts_ou_corte(origem_turno: str) -> bool:
+    """Espera o TTS. No PC, corta se o VAD abrir uma frase."""
     while tts_em_curso():
-        if fala_vad_ativa():
+        if origem_turno == "pc" and fala_vad_ativa():
             interromper_fala()
             esperar_fala_parar()
             return True
@@ -375,28 +393,38 @@ def llm_loop() -> None:
         if item is None:
             return
         prompt, texto, origem = item
+        origem_turno = origem or "pc"
         leva = [texto]
-        origens = [origem]
+        origens = [origem_turno]
         reply = None
         ids_antes: set[str] = set()
         encerrar = False
-        definir_destino(origem)
+        definir_destino(origem_turno)
         try:
             ids_antes = _ids_mensagens()
             reply = chamar_llm(prompt)
-            reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes, origens)
+            reply, ids_antes, encerrar = _juntar_falas(
+                leva, reply, ids_antes, origens, origem_turno
+            )
             while reply and not encerrar:
-                if entrada_pendente():
-                    reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes, origens)
+                if entrada_pendente(origem_turno):
+                    reply, ids_antes, encerrar = _juntar_falas(
+                        leva, reply, ids_antes, origens, origem_turno
+                    )
                     continue
-                origem = _origem_da_leva(origens)
-                definir_destino(origem)
+                definir_destino(origem_turno)
                 _falar_resposta(reply)
-                if not _esperar_tts_ou_corte():
+                if not _esperar_tts_ou_corte(origem_turno):
                     registrar("alfred", "resposta", _flow_state_now().value, reply)
-                    notificar_resposta(reply, origem, pcm_remoto() if origem != "pc" else b"")
+                    notificar_resposta(
+                        reply,
+                        origem_turno,
+                        pcm_remoto() if origem_turno != "pc" else b"",
+                    )
                     break
-                reply, ids_antes, encerrar = _juntar_falas(leva, reply, ids_antes, origens)
+                reply, ids_antes, encerrar = _juntar_falas(
+                    leva, reply, ids_antes, origens, origem_turno
+                )
         except Exception as exc:
             print(f"LLM: {exc}", file=sys.stderr, flush=True)
             reply = None
@@ -404,6 +432,8 @@ def llm_loop() -> None:
         if not reply:
             print("Não teve resposta", file=sys.stderr, flush=True)
         resposta_terminou()
+        if origem_turno != "pc":
+            fechar_turno_celular(origem_turno)
         definir_destino("pc")
         if encerrar:
             return

@@ -30,3 +30,6 @@ alfred.db
 # App do celular
 mobile/node_modules/
 mobile/.expo/
+
+credentials.json
+token.json
