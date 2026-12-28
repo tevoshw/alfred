@@ -12,7 +12,7 @@ python main.py
 
 O processo imprime `Ouvindo...` e sai com Ctrl+C. O modelo de transcrição é o `large-v3-turbo` (faster-whisper, `int8`, GPU se o CUDA estiver visível). A LLM lê `GROK_API_KEY`, `LLM_MODEL` e `GROK_URL` do `.env`.
 
-O mesmo processo também abre o servidor do celular na porta `8765`. Coloque `ALFRED_TOKEN` no `.env`. O celular usa esse código para parear. Se o token não estiver no `.env`, o Alfred gera um código e mostra no terminal.
+O mesmo processo também abre o servidor do celular na porta `8765`. Coloque `ALFRED_TOKEN` no `.env`. O celular usa esse código para parear. O código é fixo: o mesmo em casa e em outro Wi-Fi.
 
 ## Celular
 
@@ -24,7 +24,7 @@ npm install
 npx expo start
 ```
 
-Abra o Expo Go, informe o endereço e o código. Em casa, o endereço é o IP do PC com a porta, por exemplo `192.168.0.10:8765`. Segure o botão para falar, ou escreva a mensagem.
+Abra o Expo Go, informe o endereço e o código. Em casa, o endereço é o IP do PC com a porta, por exemplo `192.168.0.10:8765`. Em outro Wi-Fi, use o IP novo do PC se ele estiver nessa rede. Toque o botão para falar, toque de novo para enviar, ou escreva a mensagem.
 
 O microfone do PC continua ligado. Se o pedido veio do celular, a resposta toca no celular. Se veio do microfone do PC, a resposta toca no PC.
 
@@ -36,7 +36,7 @@ O celular fora do Wi-Fi não alcança o IP local. Com o Alfred já rodando, abra
 python abrir_tunel.py
 ```
 
-O script usa o `cloudflared` e mostra um endereço `https://....trycloudflare.com`. Coloque esse endereço no app. O código de pareamento continua obrigatório. O túnel usa HTTP/2, então funciona mesmo quando a rede bloqueia QUIC.
+O script usa o `cloudflared` e mostra um endereço `https://....trycloudflare.com`. Coloque esse endereço no app. O código de pareamento continua o mesmo. O endereço do túnel rápido pode mudar cada vez que ele abre. O túnel usa HTTP/2, então funciona mesmo quando a rede bloqueia QUIC.
 
 ## Threads e filas
 

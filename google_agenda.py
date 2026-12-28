@@ -11,10 +11,7 @@ from zoneinfo import ZoneInfo
 FUSO = ZoneInfo("America/Sao_Paulo")
 FUSO_NOME = "America/Sao_Paulo"
 CALENDARIO = "primary"
-ESCOPO = ["https://www.googleapis.com/auth/calendar"]
 _RAIZ = Path(__file__).resolve().parent
-_CREDENTIALS = _RAIZ / "credentials.json"
-_TOKEN = _RAIZ / "token.json"
 _DB_PATH = _RAIZ / "alfred.db"
 
 _lock = threading.RLock()
@@ -96,38 +93,17 @@ def _abrir_db() -> sqlite3.Connection:
 
 
 def _servico_google():
-    """Autentica uma vez e reutiliza o token salvo."""
+    """Usa o login compartilhado da conta Google."""
     global _servico
     with _lock:
         if _servico is not None:
             return _servico
+        from google_conta import ContaErro, servico
+
         try:
-            from google.auth.transport.requests import Request
-            from google.oauth2.credentials import Credentials
-            from google_auth_oauthlib.flow import InstalledAppFlow
-            from googleapiclient.discovery import build
-        except ImportError as exc:
-            raise AgendaErro(
-                "Faltam as bibliotecas do Google. Instale google-api-python-client e google-auth-oauthlib."
-            ) from exc
-
-        if not _CREDENTIALS.exists():
-            raise AgendaErro(
-                "Falta credentials.json na pasta do Alfred. "
-                "Baixe o cliente OAuth de aplicativo para computador no Google Cloud e salve com esse nome."
-            )
-
-        creds = None
-        if _TOKEN.exists():
-            creds = Credentials.from_authorized_user_file(str(_TOKEN), ESCOPO)
-        if creds is None or not creds.valid:
-            if creds is not None and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                fluxo = InstalledAppFlow.from_client_secrets_file(str(_CREDENTIALS), ESCOPO)
-                creds = fluxo.run_local_server(port=0)
-            _TOKEN.write_text(creds.to_json(), encoding="utf-8")
-        _servico = build("calendar", "v3", credentials=creds, cache_discovery=False)
+            _servico = servico("calendar", "v3")
+        except ContaErro as exc:
+            raise AgendaErro(str(exc)) from exc
         return _servico
 
 
@@ -322,26 +298,42 @@ def list_day(data: str = "") -> str:
     return f"Agenda de {formatar_data(dia)}:\n" + "\n".join(linhas)
 
 
-def _achar_evento(evento: str, data: str = "") -> dict:
+def _parece_id(texto: str) -> bool:
+    """ID do Google é longo e sem espaço. Título falado não entra nessa busca."""
+    bruto = texto.strip()
+    if len(bruto) < 16 or " " in bruto:
+        return False
+    if not any(ch.isdigit() for ch in bruto):
+        return False
+    return all(ch.isalnum() or ch in {"_", "-"} for ch in bruto)
+
+
+def _achar_evento(evento: str, data: str = "", horario: str = "") -> dict:
     bruto = evento.strip()
     if not bruto:
         raise AgendaErro("Diga qual evento mudar ou apagar.")
-    servico = _servico_google()
-    try:
-        return servico.events().get(calendarId=CALENDARIO, eventId=bruto).execute()
-    except Exception:
-        pass
+    if _parece_id(bruto):
+        try:
+            return _servico_google().events().get(calendarId=CALENDARIO, eventId=bruto).execute()
+        except Exception:
+            pass
     dia = parse_data(data)
     candidatos = []
     for item in eventos_do_dia(dia):
         titulo = (item.get("summary") or "").casefold()
         if bruto.casefold() in titulo:
             candidatos.append(item)
+    if horario.strip():
+        hora = parse_horario(horario).strftime("%H:%M")
+        candidatos = [item for item in candidatos if _hora_texto(item) == hora]
     if not candidatos:
-        raise AgendaErro(f"Não achei o evento '{evento}' em {formatar_data(dia)}.")
+        quando = f" às {horario.strip()}" if horario.strip() else ""
+        raise AgendaErro(f"Não achei o evento '{evento}'{quando} em {formatar_data(dia)}.")
     if len(candidatos) > 1:
-        nomes = ", ".join(f"{item.get('summary')} [{item.get('id')}]" for item in candidatos)
-        raise AgendaErro(f"Achei mais de um evento. Diga o id: {nomes}")
+        nomes = ", ".join(
+            f"{_hora_texto(item)} {item.get('summary')} [{item.get('id')}]" for item in candidatos
+        )
+        raise AgendaErro(f"Achei mais de um evento. Diga o horário ou o id: {nomes}")
     return candidatos[0]
 
 
@@ -357,8 +349,9 @@ def update_event(
     data: str = "",
     horario: str = "",
     serie: bool = False,
+    hora_atual: str = "",
 ) -> str:
-    atual = _achar_evento(evento, data)
+    atual = _achar_evento(evento, data, hora_atual)
     alvo_id = _id_serie(atual, serie)
     servico = _servico_google()
     corpo = servico.events().get(calendarId=CALENDARIO, eventId=alvo_id).execute()
@@ -389,11 +382,11 @@ def update_event(
     return f"Atualizei no Google Agenda: {atualizado.get('summary', '')}{quando}."
 
 
-def delete_event(evento: str, data: str = "", serie: bool = False) -> str:
-    atual = _achar_evento(evento, data)
-    alvo_id = _id_serie(atual, serie or bool(atual.get("recurrence")))
+def delete_event(evento: str, data: str = "", serie: bool = False, horario: str = "") -> str:
+    atual = _achar_evento(evento, data, horario)
+    alvo_id = _id_serie(atual, serie)
     _servico_google().events().delete(calendarId=CALENDARIO, eventId=alvo_id).execute()
-    tipo = "a série" if alvo_id != atual.get("id") or atual.get("recurrence") else "o evento"
+    tipo = "a série" if serie and alvo_id != atual.get("id") else "o evento"
     return f"Apaguei {tipo}: {atual.get('summary') or evento}."
 
 

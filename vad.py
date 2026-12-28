@@ -19,6 +19,7 @@ BLOCK_SAMPLES = SAMPLE_RATE * BLOCK_MS // 1000  # 512, janela do Silero a 16 kHz
 PREROLL_MS = 320
 SILENCE_MS = 700
 MIN_SPEECH_MS = 256
+CORTE_FALA_MS = 1000
 VAD_THRESHOLD = 0.5
 
 
@@ -45,6 +46,11 @@ class SpeechBuffer:
     def em_fala(self) -> bool:
         """True do primeiro bloco de fala até a frase fechar ou ser descartada."""
         return self._active
+
+    @property
+    def fala_ms(self) -> int:
+        """Milissegundos de fala da frase aberta. Zero quando não há frase."""
+        return self._speech_ms if self._active else 0
 
     def push(self, block: np.ndarray, is_speech: bool) -> np.ndarray | None:
         if not self._active:
@@ -105,7 +111,7 @@ def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -
     while True:
         block = block_queue.get()
         if block is None:
-            marcar_fala_vad(False)
+            marcar_fala_vad(False, 0)
             destino.put(None)
             return
         try:
@@ -114,7 +120,7 @@ def vad_loop(vad, block_queue: queue.Queue, frases: queue.Queue | None = None) -
         except Exception as exc:
             print(f"VAD: {exc}", file=sys.stderr, flush=True)
             continue
-        marcar_fala_vad(buffer.em_fala)
+        marcar_fala_vad(buffer.em_fala, buffer.fala_ms)
         if utterance is not None:
             buffers.append(utterance)
             frase_enfileirada("pc")

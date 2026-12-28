@@ -23,8 +23,9 @@ from filas import (
     entrada_pendente,
     esperar_bloco_idle,
     esperar_entrada,
+    consumir_corte_celular,
     fala_em_curso,
-    fala_vad_ativa,
+    fala_vad_ms,
     falhar_resumo_idle,
     fechar_turno_celular,
     prompt_queue,
@@ -42,17 +43,40 @@ from fluxo import (
 from middleware import criar_resumo_idle, janela_de_contexto, marcar_query, resumir_falas
 from prompts import SYSTEM_PROMPT
 from google_agenda import marcar_resumo_hoje, texto_resumo_hoje
+from vad import CORTE_FALA_MS
 from tools import (
     abertura,
+    add_contact,
     add_event,
+    add_task,
     add_weekly,
+    complete_task,
     computador,
+    create_doc,
+    default_browser,
     delete_event,
+    delete_task,
     dormir,
+    find_contact,
     horario,
     list_day,
+    list_mail,
+    list_tasks,
     luz,
+    open_route,
+    open_site,
+    read_doc,
+    read_mail,
+    read_page,
+    route,
+    search_files,
+    search_place,
+    search_site,
+    search_video,
+    send_mail,
+    translate,
     update_event,
+    weather,
 )
 from tts import (
     definir_destino,
@@ -152,6 +176,28 @@ def _get_agent():
                 list_day,
                 update_event,
                 delete_event,
+                add_task,
+                list_tasks,
+                complete_task,
+                delete_task,
+                list_mail,
+                read_mail,
+                send_mail,
+                find_contact,
+                add_contact,
+                search_place,
+                route,
+                open_route,
+                search_files,
+                read_doc,
+                create_doc,
+                search_video,
+                translate,
+                weather,
+                default_browser,
+                open_site,
+                search_site,
+                read_page,
             ],
             middleware=[criar_resumo_idle(llm), janela_de_contexto],
             checkpointer=checkpointer,
@@ -390,13 +436,19 @@ def _juntar_falas(
 
 
 def _esperar_tts_ou_corte(origem_turno: str) -> bool:
-    """Espera o TTS. No PC, corta se o VAD abrir uma frase."""
+    """Espera o TTS. Corta no PC com 1 s de fala, e no celular com pedido novo."""
     while tts_em_curso():
-        if origem_turno == "pc" and fala_vad_ativa():
+        if origem_turno == "pc" and fala_vad_ms() >= CORTE_FALA_MS:
+            interromper_fala()
+            esperar_fala_parar()
+            return True
+        if origem_turno != "pc" and consumir_corte_celular(origem_turno):
             interromper_fala()
             esperar_fala_parar()
             return True
         esperar_entrada(0.02)
+    if origem_turno != "pc":
+        consumir_corte_celular(origem_turno)
     return False
 
 

@@ -6,7 +6,6 @@ import hmac
 import json
 import os
 import queue
-import secrets
 import threading
 import uuid
 from pathlib import Path
@@ -14,17 +13,20 @@ from pathlib import Path
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from audio_remoto import decodificar, frases_do_audio, pcm_para_wav
+from audio_remoto import decodificar, fala_ms_do_audio, frases_do_audio, pcm_para_wav
 from banco import listar_conversa
 from filas import (
     abrir_turno_celular,
     buffers,
     fechar_turno_celular,
     frase_enfileirada,
+    pedir_corte_celular,
     publicar_texto,
 )
 from fluxo import _flow_state_now, _load_env
 from ponte import ouvir_estado, ouvir_ignorado, ouvir_resposta, ouvir_transcricao
+from tts import tts_em_curso
+from vad import CORTE_FALA_MS
 
 PORTA_PADRAO = 8765
 _clientes: dict[str, "Cliente"] = {}
@@ -50,8 +52,7 @@ def iniciar_servidor(utterance_queue: queue.Queue, vad) -> str:
     _vad = vad
     _token = os.environ.get("ALFRED_TOKEN", "").strip()
     if not _token:
-        _token = secrets.token_urlsafe(18)
-        print(f"ALFRED_TOKEN ausente no .env. Código desta sessão: {_token}", flush=True)
+        raise RuntimeError("Coloque ALFRED_TOKEN no .env. O código de pareamento precisa ser fixo.")
 
     ouvir_estado(_quando_estado)
     ouvir_transcricao(_quando_transcricao)
@@ -147,6 +148,9 @@ async def _tratar(cliente: Cliente, mensagem: dict) -> None:
         if not texto:
             await cliente.fila.put({"type": "error", "message": "Mensagem vazia."})
             return
+        _mandar(cliente.id, {"type": "stop"})
+        if tts_em_curso():
+            pedir_corte_celular(cliente.id)
         abrir_turno_celular(cliente.id)
         publicar_texto((texto, cliente.id))
         return
@@ -162,6 +166,7 @@ async def _tratar_audio(cliente: Cliente, mensagem: dict) -> None:
         dados = base64.b64decode(str(mensagem.get("data", "")), validate=False)
         audio = await asyncio.to_thread(decodificar, dados)
         frases = await asyncio.to_thread(frases_do_audio, _probabilidade_fala, audio)
+        fala_ms = await asyncio.to_thread(fala_ms_do_audio, _probabilidade_fala, audio)
     except Exception as exc:
         fechar_turno_celular(cliente.id)
         await cliente.fila.put({"type": "error", "message": str(exc)})
@@ -170,6 +175,10 @@ async def _tratar_audio(cliente: Cliente, mensagem: dict) -> None:
         fechar_turno_celular(cliente.id)
         await cliente.fila.put({"type": "error", "message": "Não ouvi fala."})
         return
+    if fala_ms >= CORTE_FALA_MS:
+        _mandar(cliente.id, {"type": "stop"})
+        if tts_em_curso():
+            pedir_corte_celular(cliente.id)
     assert _utterance_queue is not None
     for frase in frases:
         buffers.append(frase)
@@ -232,6 +241,13 @@ def _espalhar(mensagem: dict) -> None:
         clientes = list(_clientes.values())
     for cliente in clientes:
         _agendar(cliente, mensagem)
+
+
+def abrir_url_celular(cliente_id: str, url: str) -> None:
+    """Pede ao celular para abrir o link no aparelho que falou."""
+    if not cliente_id or cliente_id == "pc" or not url.strip():
+        return
+    _mandar(cliente_id, {"type": "open_url", "url": url.strip()})
 
 
 def _mandar(cliente_id: str, mensagem: dict) -> None:

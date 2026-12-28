@@ -5,7 +5,7 @@ import wave
 
 import numpy as np
 
-from vad import BLOCK_SAMPLES, SAMPLE_RATE, SpeechBuffer, VAD_THRESHOLD
+from vad import BLOCK_MS, BLOCK_SAMPLES, SAMPLE_RATE, SpeechBuffer, VAD_THRESHOLD
 
 LIMITE_BYTES = 8 * 1024 * 1024
 LIMITE_AMOSTRAS = SAMPLE_RATE * 60
@@ -46,6 +46,21 @@ def frases_do_audio(vad, audio: np.ndarray) -> list[np.ndarray]:
     if ultima is not None:
         frases.append(ultima)
     return frases
+
+
+def fala_ms_do_audio(vad, audio: np.ndarray) -> int:
+    """Soma os blocos de 32 ms que o VAD marcou como fala."""
+    if audio.size == 0:
+        return 0
+    resto = audio.size % BLOCK_SAMPLES
+    if resto:
+        audio = np.concatenate([audio, np.zeros(BLOCK_SAMPLES - resto, dtype=np.float32)])
+    fala_ms = 0
+    for inicio in range(0, audio.size, BLOCK_SAMPLES):
+        bloco = np.ascontiguousarray(audio[inicio : inicio + BLOCK_SAMPLES], dtype=np.float32)
+        if float(vad(bloco)) >= VAD_THRESHOLD:
+            fala_ms += BLOCK_MS
+    return fala_ms
 
 
 def pcm_para_wav(pcm: bytes, taxa: int = 48_000) -> bytes:

@@ -19,8 +19,10 @@ utterance_queue: queue.Queue = queue.Queue()
 _entrada_lock = threading.Lock()
 _entrada_cv = threading.Condition(_entrada_lock)
 _fala_vad = False
+_fala_ms = 0
 _frases_pendentes = 0
 _frases_por_origem: dict[str, int] = {}
+_corte_celular: set[str] = set()
 
 # Pedido do celular em aberto. Enquanto isso, o microfone do PC não vira pergunta.
 _turno_lock = threading.Lock()
@@ -98,17 +100,45 @@ def avisar_entrada() -> None:
         _entrada_cv.notify_all()
 
 
-def marcar_fala_vad(ativa: bool) -> None:
-    """Publica se o buffer do VAD está no meio de uma frase."""
-    global _fala_vad
+def marcar_fala_vad(ativa: bool, fala_ms: int = 0) -> None:
+    """Publica se o buffer do VAD está no meio de uma frase e quanto já falou."""
+    global _fala_vad, _fala_ms
     with _entrada_cv:
         _fala_vad = ativa
+        _fala_ms = fala_ms if ativa else 0
         _entrada_cv.notify_all()
 
 
 def fala_vad_ativa() -> bool:
     with _entrada_cv:
         return _fala_vad
+
+
+def fala_vad_ms() -> int:
+    with _entrada_cv:
+        return _fala_ms
+
+
+def pedir_corte_celular(origem: str) -> None:
+    """Marca que o celular mandou um pedido novo capaz de cortar a fala atual."""
+    if not origem or origem == "pc":
+        return
+    with _entrada_cv:
+        _corte_celular.add(origem)
+        _entrada_cv.notify_all()
+
+
+def corte_celular_pedido(origem: str) -> bool:
+    with _entrada_cv:
+        return origem in _corte_celular
+
+
+def consumir_corte_celular(origem: str) -> bool:
+    with _entrada_cv:
+        if origem not in _corte_celular:
+            return False
+        _corte_celular.discard(origem)
+        return True
 
 
 def frase_enfileirada(origem: str = "pc") -> None:

@@ -12,18 +12,23 @@ import numpy as np
 import pytest
 from websockets.asyncio.client import connect
 
-from audio_remoto import decodificar, frases_do_audio, pcm_para_wav
+from audio_remoto import decodificar, fala_ms_do_audio, frases_do_audio, pcm_para_wav
 from filas import (
     abrir_turno_celular,
+    consumir_corte_celular,
+    corte_celular_pedido,
     entrada_pendente,
+    fala_vad_ms,
     fechar_turno_celular,
+    marcar_fala_vad,
+    pedir_corte_celular,
     publicar_texto,
     text_queue,
     turno_celular_aberto,
 )
-from llm import _origem_da_leva, separar_falas_do_turno
+from llm import _esperar_tts_ou_corte, _origem_da_leva, separar_falas_do_turno
 from servidor import iniciar_servidor
-from vad import SAMPLE_RATE
+from vad import BLOCK_MS, CORTE_FALA_MS, SAMPLE_RATE, SpeechBuffer
 
 
 class VadFalso:
@@ -97,6 +102,8 @@ def test_texto_entra_na_fila(servidor):
             pronto = await _receber(ws, "auth_ok")
             assert pronto["estado"] in {"idle", "ativo", "processando"}
             await ws.send(json.dumps({"type": "text", "text": "Alfred, que horas são?"}))
+            aviso = await _receber(ws, "stop")
+            assert aviso["type"] == "stop"
             texto, origem = await asyncio.to_thread(text_queue.get, True, 3)
             assert texto == "Alfred, que horas são?"
             assert origem != "pc"
@@ -172,3 +179,85 @@ def test_turno_do_celular_abre_e_fecha():
     assert turno_celular_aberto() is True
     fechar_turno_celular("celular-1")
     assert turno_celular_aberto() is False
+
+
+def _encher_fala(buffer: SpeechBuffer, fala_ms: int) -> None:
+    bloco = np.zeros(SAMPLE_RATE * BLOCK_MS // 1000, dtype=np.float32)
+    for _ in range(fala_ms // BLOCK_MS):
+        buffer.push(bloco, True)
+
+
+def test_corte_espera_um_segundo_de_fala():
+    curto = SpeechBuffer()
+    _encher_fala(curto, 896)
+    assert curto.fala_ms < CORTE_FALA_MS
+    longo = SpeechBuffer()
+    _encher_fala(longo, 1024)
+    assert longo.fala_ms >= CORTE_FALA_MS
+    marcar_fala_vad(True, longo.fala_ms)
+    try:
+        assert fala_vad_ms() >= CORTE_FALA_MS
+    finally:
+        marcar_fala_vad(False, 0)
+
+
+def test_frase_curta_ainda_fecha_para_o_whisper():
+    buffer = SpeechBuffer()
+    bloco = np.zeros(SAMPLE_RATE * BLOCK_MS // 1000, dtype=np.float32)
+    _encher_fala(buffer, 320)
+    frase = None
+    for _ in range(30):
+        frase = buffer.push(bloco, False)
+        if frase is not None:
+            break
+    assert frase is not None
+
+
+def test_texto_novo_pede_corte_no_celular():
+    consumir_corte_celular("celular-1")
+    pedir_corte_celular("celular-1")
+    assert corte_celular_pedido("celular-1") is True
+    assert consumir_corte_celular("celular-1") is True
+    assert corte_celular_pedido("celular-1") is False
+
+
+def test_audio_curto_do_celular_nao_chega_a_um_segundo():
+    audio = decodificar(_wav_tom(0.6))
+    assert fala_ms_do_audio(VadFalso(), audio) < CORTE_FALA_MS
+    longo = decodificar(_wav_tom(1.2))
+    assert fala_ms_do_audio(VadFalso(), longo) >= CORTE_FALA_MS
+
+
+def test_corte_do_pc_so_com_um_segundo(monkeypatch):
+    estado = {"vivo": True, "cortes": 0}
+
+    def falso_tts():
+        return estado["vivo"]
+
+    def falso_corte():
+        estado["cortes"] += 1
+        estado["vivo"] = False
+
+    def falso_espera(_timeout=None):
+        if estado["cortes"] == 0:
+            estado["vivo"] = False
+
+    monkeypatch.setattr("llm.tts_em_curso", falso_tts)
+    monkeypatch.setattr("llm.interromper_fala", falso_corte)
+    monkeypatch.setattr("llm.esperar_fala_parar", lambda: None)
+    monkeypatch.setattr("llm.esperar_entrada", falso_espera)
+    marcar_fala_vad(True, 896)
+    try:
+        assert _esperar_tts_ou_corte("pc") is False
+        assert estado["cortes"] == 0
+    finally:
+        marcar_fala_vad(False, 0)
+
+    estado["vivo"] = True
+    estado["cortes"] = 0
+    marcar_fala_vad(True, 1024)
+    try:
+        assert _esperar_tts_ou_corte("pc") is True
+        assert estado["cortes"] == 1
+    finally:
+        marcar_fala_vad(False, 0)
